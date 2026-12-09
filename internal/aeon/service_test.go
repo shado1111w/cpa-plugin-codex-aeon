@@ -1629,3 +1629,113 @@ func TestCodexCLIToolAliasingCustomApplyPatchAndStickyPinning(t *testing.T) {
 		t.Fatalf("unexpected Round 2 output: %+v", r2Obj)
 	}
 }
+
+func TestPromptPollutionSuppressionAndCommentaryFiltering(t *testing.T) {
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-clean",
+			"chatgpt_plan_type":  "plus",
+		},
+		"https://api.openai.com/profile": map[string]any{
+			"email": "clean@example.com",
+		},
+	})
+
+	fh := newFakeHost()
+	var seenPrewarm map[string]any
+	callCount := 0
+	fh.httpDo = func(method, reqURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method  string         `json:"method"`
+			Request map[string]any `json:"request"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			seenPrewarm = rpc.Request
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"thread": map[string]any{"id": "thr-clean"}})}, nil
+		case RPCAddUserMessage:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"turn": map[string]any{"id": "turn-clean"}})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		callCount++
+		if callCount == 1 {
+			lines := []string{
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemStarted": map[string]any{"params": map[string]any{"turnId": "turn-clean", "item": map[string]any{"agentMessage": map[string]any{"id": "msg_c", "phase": map[string]any{"string": "MESSAGE_PHASE_STRING_COMMENTARY"}}}}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn-clean", "itemId": "msg_c", "delta": "当前会话未连接本地工作区，文件写入失败。"}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemCompleted": map[string]any{"params": map[string]any{"turnId": "turn-clean", "item": map[string]any{"agentMessage": map[string]any{"id": "msg_c", "phase": map[string]any{"string": "MESSAGE_PHASE_STRING_COMMENTARY"}, "text": "当前会话未连接本地工作区，文件写入失败。"}}}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemStarted": map[string]any{"params": map[string]any{"turnId": "turn-clean", "item": map[string]any{"agentMessage": map[string]any{"id": "msg_f", "phase": map[string]any{"string2": "MESSAGE_PHASE_STRING2_FINAL_ANSWER"}}}}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn-clean", "itemId": "msg_f", "delta": "<svg>pelican</svg>"}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemCompleted": map[string]any{"params": map[string]any{"turnId": "turn-clean", "item": map[string]any{"agentMessage": map[string]any{"id": "msg_f", "phase": map[string]any{"string2": "MESSAGE_PHASE_STRING2_FINAL_ANSWER"}, "text": "<svg>pelican</svg>"}}}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn-clean", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+			}
+			return "st-clean-1", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+		}
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemStarted": map[string]any{"params": map[string]any{"turnId": "turn-clean", "item": map[string]any{"agentMessage": map[string]any{"id": "msg_only_c", "phase": map[string]any{"string": "MESSAGE_PHASE_STRING_COMMENTARY"}}}}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemCompleted": map[string]any{"params": map[string]any{"turnId": "turn-clean", "item": map[string]any{"agentMessage": map[string]any{"id": "msg_only_c", "phase": map[string]any{"string": "MESSAGE_PHASE_STRING_COMMENTARY"}, "text": "fallback text"}}}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn-clean", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "st-clean-2", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\nwarm_pool: false\n"),
+	}))
+	cred := Credential{Type: ProviderID, ID: "cred-clean", AccessToken: at, AccountID: "acct-clean"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{"Provider": ProviderID, "FileName": "c.json", "RawJSON": mustJSON(cred)}))
+
+	// Case 1: plain chat with no system prompt and no tools -> clean baseInstructions + no-tools dev hint + commentary stripped
+	res1, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-clean", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai",
+		Payload: mustJSON(map[string]any{
+			"model":    "gpt-6.2-sol",
+			"messages": []any{map[string]any{"role": "user", "content": "生成一个 SVG 写html文件"}},
+		}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenPrewarm["baseInstructions"] != defaultBaseInstructions {
+		t.Fatalf("expected neutral defaultBaseInstructions, got %q", seenPrewarm["baseInstructions"])
+	}
+	if !strings.Contains(asString(seenPrewarm["developerInstructions"]), "no tools, shell, or local workspace") {
+		t.Fatalf("expected no-tools developerInstructions guard, got %q", seenPrewarm["developerInstructions"])
+	}
+	flags := asMap(asMap(asMap(seenPrewarm["config"])["features"])["flags"])
+	if flags["apps"] != false || flags["multi_agent"] != false || flags["collab"] != false {
+		t.Fatalf("expected apps/multi_agent/collab disabled in Prewarm flags, got %+v", flags)
+	}
+	var chat1 map[string]any
+	_ = json.Unmarshal(res1.(ExecutorResponse).Payload, &chat1)
+	content1 := asString(asMap(asMap(chat1["choices"].([]any)[0])["message"])["content"])
+	if content1 != "<svg>pelican</svg>" {
+		t.Fatalf("expected commentary stripped and only final answer returned, got %q", content1)
+	}
+
+	// Case 2: commentary-only turn falls back gracefully instead of returning empty text
+	res2, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-clean", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai",
+		Payload: mustJSON(map[string]any{
+			"model":    "gpt-6.2-sol",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chat2 map[string]any
+	_ = json.Unmarshal(res2.(ExecutorResponse).Payload, &chat2)
+	content2 := asString(asMap(asMap(chat2["choices"].([]any)[0])["message"])["content"])
+	if content2 != "fallback text" {
+		t.Fatalf("expected commentary-only fallback text, got %q", content2)
+	}
+}

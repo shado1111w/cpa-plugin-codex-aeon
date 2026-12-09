@@ -10,6 +10,8 @@ import (
 )
 
 const (
+	defaultBaseInstructions     = "You are a helpful AI assistant. Follow the user's instructions directly and concisely."
+	defaultNoToolsDevHint       = "This is a text-only session with no tools, shell, or local workspace. Never call any built-in tools (such as exec, apply_patch, or wait_for_environment), never narrate workspace or file-write failures, and respond directly with the requested content."
 	defaultToolBaseInstructions = "You are a helpful AI assistant. Use the provided tools directly whenever the user's request requires reading, writing, searching, or executing actions."
 	maxAccumulatedTextBytes     = 4 * 1024 * 1024
 )
@@ -220,9 +222,13 @@ var reservedCloudToolNames = map[string]bool{
 	"request_user_input": true,
 	"web_search":         true,
 	"js_repl":            true,
-	"list_mcp_resources": true,
-	"read_mcp_resource":  true,
-	"spawn_agent":        true,
+	"list_mcp_resources":          true,
+	"list_mcp_resource_templates": true,
+	"read_mcp_resource":           true,
+	"wait_for_environment":        true,
+	"request_user_input_async":    true,
+	"send_message_to_user_async":  true,
+	"spawn_agent":                 true,
 	"send_input":         true,
 	"wait":               true,
 	"close_agent":        true,
@@ -539,14 +545,23 @@ func splitInstructions(sysParts, devParts []string, hasTools bool, toolChoiceHin
 	if toolChoiceHint != "" {
 		cleanDev = append(cleanDev, toolChoiceHint)
 	}
+	if !hasTools {
+		cleanDev = append(cleanDev, defaultNoToolsDevHint)
+	}
 	baseInstr = strings.Join(cleanSys, "\n\n")
 	devInstr = strings.Join(cleanDev, "\n\n")
-	if baseInstr == "" && hasTools {
-		if devInstr != "" {
-			baseInstr = devInstr
-			devInstr = ""
+	if baseInstr == "" {
+		if hasTools {
+			if devInstr != "" {
+				baseInstr = devInstr
+				devInstr = ""
+			} else {
+				baseInstr = defaultToolBaseInstructions
+			}
 		} else {
-			baseInstr = defaultToolBaseInstructions
+			// Always override Codex Cloud's built-in coding-agent system prompt in plain chat
+			// sessions so the model never assumes a local workspace or narrates failed disk writes.
+			baseInstr = defaultBaseInstructions
 		}
 	}
 	return baseInstr, devInstr

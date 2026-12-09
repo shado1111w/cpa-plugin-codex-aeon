@@ -327,9 +327,13 @@ func newSessionManager() *sessionManager {
 	}
 }
 
-func standbyKey(accountID, model, devInstr, tier string) string {
-	sum := sha256.Sum256([]byte(accountID + "\x00" + model + "\x00" + tier + "\x00" + devInstr))
+func standbyKey(accountID, model, baseInstr, devInstr, tier string) string {
+	sum := sha256.Sum256([]byte(accountID + "\x00" + model + "\x00" + tier + "\x00" + baseInstr + "\x00" + devInstr))
 	return hex.EncodeToString(sum[:8])
+}
+
+func isStandbyEligibleBase(baseInstr string) bool {
+	return baseInstr == "" || baseInstr == defaultBaseInstructions
 }
 
 func (sm *sessionManager) pruneLocked() {
@@ -792,7 +796,15 @@ func (s *Service) prewarmAeonChild(cred Credential, opts AeonExecOptions) (threa
 		"enableTokenUsageProjection": true,
 		"sandbox":                    sandbox,
 		"approvalPolicy":             map[string]any{"string": approval},
-		"config":                     map[string]any{"features": map[string]any{"flags": map[string]any{"apps": false}}},
+		"config": map[string]any{
+			"features": map[string]any{
+				"flags": map[string]any{
+					"apps":        false,
+					"multi_agent": false,
+					"collab":      false,
+				},
+			},
+		},
 	}
 	if tier != "" {
 		req["serviceTier"] = map[string]any{"string": tier}
@@ -827,11 +839,11 @@ func (s *Service) prewarmAeonChild(cred Credential, opts AeonExecOptions) (threa
 }
 
 func (s *Service) replenishStandbyAsync(cred Credential, opts AeonExecOptions) {
-	if !opts.WarmPool || opts.BaseInstructions != "" || len(opts.DynamicTools) > 0 {
+	if !opts.WarmPool || !isStandbyEligibleBase(opts.BaseInstructions) || len(opts.DynamicTools) > 0 {
 		return
 	}
 	tier := NormalizeServiceTier(opts.ServiceTier, "")
-	key := standbyKey(cred.AccountID, opts.Model, opts.DeveloperInstructions, tier)
+	key := standbyKey(cred.AccountID, opts.Model, opts.BaseInstructions, opts.DeveloperInstructions, tier)
 	if !s.sessions.beginReplenish(key) {
 		return
 	}
@@ -842,6 +854,7 @@ func (s *Service) replenishStandbyAsync(cred Credential, opts AeonExecOptions) {
 	bgOpts := AeonExecOptions{
 		Model:                 opts.Model,
 		ServiceTier:           tier,
+		BaseInstructions:      opts.BaseInstructions,
 		DeveloperInstructions: opts.DeveloperInstructions,
 	}
 	go func() {
@@ -1110,8 +1123,8 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 		}
 	}
 	if threadID == "" {
-		canStandby := opts.WarmPool && opts.BaseInstructions == "" && len(opts.DynamicTools) == 0
-		key := standbyKey(cred.AccountID, opts.Model, opts.DeveloperInstructions, requestedTier)
+		canStandby := opts.WarmPool && isStandbyEligibleBase(opts.BaseInstructions) && len(opts.DynamicTools) == 0
+		key := standbyKey(cred.AccountID, opts.Model, opts.BaseInstructions, opts.DeveloperInstructions, requestedTier)
 		if canStandby {
 			if picked, ok := s.sessions.popStandby(key); ok {
 				threadID = picked.threadID
@@ -1230,6 +1243,28 @@ func (s *Service) runResumedToolTurn(cred Credential, opts AeonExecOptions, pend
 	return true, err
 }
 
+func extractAgentMessagePhase(am map[string]any) string {
+	if am == nil {
+		return ""
+	}
+	var raw string
+	switch p := am["phase"].(type) {
+	case string:
+		raw = p
+	case map[string]any:
+		raw = firstNonEmpty(asString(p["string"]), asString(p["string2"]))
+	}
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(upper, "COMMENTARY"):
+		return "commentary"
+	case strings.Contains(upper, "FINAL_ANSWER"):
+		return "final_answer"
+	default:
+		return ""
+	}
+}
+
 func (s *Service) pumpAttachNDJSON(
 	cred Credential,
 	opts AeonExecOptions,
@@ -1243,6 +1278,11 @@ func (s *Service) pumpAttachNDJSON(
 	var collectedToolCalls []AeonToolCall
 	seenNewReqIDs := map[string]bool{}
 	completed := false
+	suppressCommentary := len(opts.DynamicTools) == 0
+	itemPhases := map[string]string{}
+	emittedFinalText := false
+	lastCommentaryItemID := ""
+	lastCommentaryText := ""
 
 	var buf bytes.Buffer
 	const maxLineBytes = 4 * 1024 * 1024
@@ -1424,12 +1464,31 @@ func (s *Service) pumpAttachNDJSON(
 			return false, nil
 		}
 
+		if p := asMap(asMap(notif["itemStarted"])["params"]); p != nil {
+			if pTurn := asString(p["turnId"]); turnID != "" && pTurn != "" && pTurn != turnID {
+				return false, nil
+			}
+			if am := asMap(asMap(p["item"])["agentMessage"]); am != nil {
+				if id := asString(am["id"]); id != "" {
+					if ph := extractAgentMessagePhase(am); ph != "" {
+						itemPhases[id] = ph
+					}
+				}
+			}
+			return false, nil
+		}
+
 		if p := asMap(asMap(notif["itemAgentMessageDelta"])["params"]); p != nil {
 			if pTurn := asString(p["turnId"]); turnID != "" && pTurn != "" && pTurn != turnID {
 				return false, nil
 			}
+			itemID := asString(p["itemId"])
+			if suppressCommentary && itemID != "" && itemPhases[itemID] == "commentary" {
+				return false, nil
+			}
 			if d, ok := p["delta"].(string); ok && d != "" {
-				if err := onEvent(AeonEvent{Type: "text_delta", ItemID: asString(p["itemId"]), Delta: d}); err != nil {
+				emittedFinalText = true
+				if err := onEvent(AeonEvent{Type: "text_delta", ItemID: itemID, Delta: d}); err != nil {
 					s.interruptTurnBestEffort(cred, threadID, turnID)
 					return true, err
 				}
@@ -1442,8 +1501,21 @@ func (s *Service) pumpAttachNDJSON(
 				return false, nil
 			}
 			if am := asMap(asMap(p["item"])["agentMessage"]); am != nil {
+				itemID := asString(am["id"])
+				phase := extractAgentMessagePhase(am)
+				if phase != "" && itemID != "" {
+					itemPhases[itemID] = phase
+				} else if itemID != "" {
+					phase = itemPhases[itemID]
+				}
 				if txt, ok := am["text"].(string); ok && txt != "" {
-					if err := onEvent(AeonEvent{Type: "agent_message_completed", ItemID: asString(am["id"]), Text: txt}); err != nil {
+					if suppressCommentary && phase == "commentary" {
+						lastCommentaryItemID = itemID
+						lastCommentaryText = txt
+						return false, nil
+					}
+					emittedFinalText = true
+					if err := onEvent(AeonEvent{Type: "agent_message_completed", ItemID: itemID, Text: txt}); err != nil {
 						return true, err
 					}
 				}
@@ -1489,6 +1561,12 @@ func (s *Service) pumpAttachNDJSON(
 			stopReason := "stop"
 			if len(collectedToolCalls) > 0 {
 				stopReason = "tool_calls"
+			}
+			if suppressCommentary && !emittedFinalText && len(collectedToolCalls) == 0 && lastCommentaryText != "" {
+				emittedFinalText = true
+				if err := onEvent(AeonEvent{Type: "agent_message_completed", ItemID: lastCommentaryItemID, Text: lastCommentaryText}); err != nil {
+					return true, err
+				}
 			}
 			turnErr := asString(asMap(turnObj["error"])["message"])
 			if err := onEvent(AeonEvent{
