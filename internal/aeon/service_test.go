@@ -261,6 +261,20 @@ func TestAutoImportCPACodexAndRTExchange(t *testing.T) {
 	if _, err := ParseFlexibleImport(`{"WARNING_BANNER": "broken`, "", "", ""); err == nil {
 		t.Fatalf("expected error for broken JSON")
 	}
+
+	// 6. Tolerate JSON pasted into explicitAT box, single-backtick wrapped JSON, Bearer prefix, and raw prioritized over stray explicitAT
+	if creds, err := ParseFlexibleImport("", string(sessionJSON), "", "box-json"); err != nil || len(creds) != 1 || creds[0].AccessToken != atCPA {
+		t.Fatalf("failed when JSON pasted in AT box: creds=%+v err=%v", creds, err)
+	}
+	if creds, err := ParseFlexibleImport("`"+string(sessionJSON)+"`", "", "", ""); err != nil || len(creds) != 1 || creds[0].AccessToken != atCPA {
+		t.Fatalf("failed on single-backtick wrapped JSON: creds=%+v err=%v", creds, err)
+	}
+	if creds, err := ParseFlexibleImport("", `"Bearer `+atCPA+`"`, "", ""); err != nil || len(creds) != 1 || creds[0].AccessToken != atCPA {
+		t.Fatalf("failed on quoted Bearer AT: creds=%+v err=%v", creds, err)
+	}
+	if creds, err := ParseFlexibleImport(string(sessionJSON), "autofill-junk", "", ""); err != nil || len(creds) != 1 || creds[0].AccessToken != atCPA {
+		t.Fatalf("expected raw JSON to take precedence over stray autofill AT: creds=%+v err=%v", creds, err)
+	}
 }
 
 func TestThinkingEffortAndMultiProtocolExecution(t *testing.T) {

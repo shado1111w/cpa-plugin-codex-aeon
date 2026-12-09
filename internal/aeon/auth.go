@@ -187,18 +187,44 @@ func ParseCodexAuthJSON(raw []byte, source string) (Credential, error) {
 
 // ParseFlexibleImport accepts JSON object, JSON array, or line-delimited AT/RT text.
 func ParseFlexibleImport(rawText, explicitAT, explicitRT, label string) ([]Credential, error) {
-	explicitAT = strings.TrimSpace(explicitAT)
-	explicitRT = strings.TrimSpace(explicitRT)
+	explicitAT = cleanTokenInput(explicitAT)
+	explicitRT = cleanTokenInput(explicitRT)
 	rawText = stripCodeFence(strings.TrimSpace(rawText))
 
-	if explicitAT != "" || explicitRT != "" {
-		if explicitAT != "" && !looksLikeToken(explicitAT) {
-			return nil, fail(400, "invalid_request", "Access Token 格式无效")
+	// If the user pasted JSON (or AT|RT line) directly into the AT/RT single-line input box, handle it seamlessly.
+	if rawText == "" && (strings.HasPrefix(explicitAT, "{") || strings.HasPrefix(explicitAT, "[") || strings.Contains(explicitAT, "|")) {
+		rawText = stripCodeFence(explicitAT)
+		explicitAT = ""
+	}
+	if rawText == "" && (strings.HasPrefix(explicitRT, "{") || strings.HasPrefix(explicitRT, "[") || strings.Contains(explicitRT, "|")) {
+		rawText = stripCodeFence(explicitRT)
+		explicitRT = ""
+	}
+
+	if rawText == "" && (explicitAT != "" || explicitRT != "") {
+		if explicitAT != "" && isRefreshTokenPrefix(explicitAT) && explicitRT == "" {
+			explicitRT = explicitAT
+			explicitAT = ""
 		}
-		if explicitRT != "" && !looksLikeToken(explicitRT) {
-			return nil, fail(400, "invalid_request", "Refresh Token 格式无效")
+		if explicitAT != "" && !looksLikeToken(explicitAT) {
+			return nil, fail(400, "invalid_request", "Access Token 格式无效（如粘贴的是 JSON 请贴到下方大输入框，或检查是否包含多余字符）")
+		}
+		var sessionTok string
+		if explicitRT != "" {
+			if !looksLikeToken(explicitRT) {
+				return nil, fail(400, "invalid_request", "Refresh Token 格式无效")
+			}
+			// ChatGPT web sessionToken is a 5-part JWE (4 dots, starts with eyJ).
+			if strings.HasPrefix(explicitRT, "eyJ") && strings.Count(explicitRT, ".") == 4 {
+				sessionTok = explicitRT
+				explicitRT = ""
+			}
 		}
 		c := buildCredentialFromTokens(explicitAT, explicitRT, "", "", label, "manual")
+		if sessionTok != "" {
+			c.SessionToken = sessionTok
+			c.ID = stableCredentialID(c)
+		}
 		return []Credential{c}, nil
 	}
 	if rawText == "" {
@@ -289,15 +315,34 @@ func ParseFlexibleImport(rawText, explicitAT, explicitRT, label string) ([]Crede
 }
 
 func stripCodeFence(s string) string {
-	if !strings.HasPrefix(s, "```") {
-		return s
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		}
+		if idx := strings.LastIndex(s, "```"); idx >= 0 {
+			s = s[:idx]
+		}
+		s = strings.TrimSpace(s)
 	}
-	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-		s = s[nl+1:]
+	if len(s) >= 2 && strings.HasPrefix(s, "`") && strings.HasSuffix(s, "`") {
+		s = strings.TrimSpace(s[1 : len(s)-1])
 	}
-	if idx := strings.LastIndex(s, "```"); idx >= 0 {
-		s = s[:idx]
+	return s
+}
+
+func cleanTokenInput(s string) string {
+	s = stripCodeFence(strings.TrimSpace(s))
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
 	}
+	if len(s) > 7 && strings.EqualFold(s[:7], "Bearer ") {
+		s = strings.TrimSpace(s[7:])
+	}
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	s = strings.TrimRight(s, ",;")
 	return strings.TrimSpace(s)
 }
 

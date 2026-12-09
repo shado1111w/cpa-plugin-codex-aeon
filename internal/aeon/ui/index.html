@@ -121,9 +121,9 @@
     </div>
 
     <div class="row" style="margin-bottom:10px">
-      <div class="field"><label>Access Token (AT，可留空仅填 RT)</label><input id="inAT" type="password" placeholder="eyJ..."></div>
-      <div class="field"><label>Refresh Token (RT，支持仅填 RT 自动换 AT)</label><input id="inRT" type="password" placeholder="rt_..."></div>
-      <div class="field" style="max-width:200px"><label>备注名（可选）</label><input id="inLabel" placeholder="例如 work-pro"></div>
+      <div class="field"><label>Access Token (AT，可留空仅填 RT)</label><input id="inAT" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore placeholder="eyJ..."></div>
+      <div class="field"><label>Refresh Token (RT，支持仅填 RT 自动换 AT)</label><input id="inRT" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore placeholder="rt_..."></div>
+      <div class="field" style="max-width:200px"><label>备注名（可选）</label><input id="inLabel" type="text" autocomplete="off" placeholder="例如 work-pro"></div>
     </div>
     <div style="margin-bottom:10px">
       <label class="muted" style="display:block;margin-bottom:4px">或直接粘贴 auth.json / ChatGPT session JSON（支持 accessToken） / 批量行（支持每行 AT|RT、单行 RT 或 JSON 数组）</label>
@@ -558,12 +558,15 @@
     const btn = document.getElementById('btnImport');
     if (btn) btn.disabled = true;
     try {
-      const payload = {
-        access_token: document.getElementById('inAT').value.trim(),
-        refresh_token: document.getElementById('inRT').value.trim(),
-        label: document.getElementById('inLabel').value.trim(),
-        raw: document.getElementById('inRaw').value.trim(),
-      };
+      const raw = document.getElementById('inRaw').value.trim();
+      const payload = raw
+        ? { raw, label: document.getElementById('inLabel').value.trim() }
+        : {
+            access_token: document.getElementById('inAT').value.trim(),
+            refresh_token: document.getElementById('inRT').value.trim(),
+            label: document.getElementById('inLabel').value.trim(),
+            raw: '',
+          };
       const res = await api('/credentials', { method: 'POST', body: JSON.stringify(payload) });
       document.getElementById('inAT').value = '';
       document.getElementById('inRT').value = '';
