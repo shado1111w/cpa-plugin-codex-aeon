@@ -138,16 +138,18 @@ func (s *Service) CallASBUnary(callbackID, method string, request any, cred Cred
 		)
 		code := "upstream_error"
 		retryable := resp.StatusCode == 429 || resp.StatusCode >= 500
+		credScoped := resp.StatusCode == 401 || resp.StatusCode == 429
 		if resp.StatusCode == 429 {
 			code = "transient_rate_limit"
 		} else if resp.StatusCode == 401 {
 			code = "auth_expired"
 		}
 		return nil, &APIError{
-			Status:    resp.StatusCode,
-			Code:      code,
-			Message:   fmt.Sprintf("ASB %s failed (HTTP %d): %s", method, resp.StatusCode, msg),
-			Retryable: retryable,
+			Status:           resp.StatusCode,
+			Code:             code,
+			Message:          fmt.Sprintf("ASB %s failed (HTTP %d): %s", method, resp.StatusCode, msg),
+			Retryable:        retryable,
+			CredentialScoped: credScoped,
 		}
 	}
 	if parsed != nil {

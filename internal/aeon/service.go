@@ -820,7 +820,7 @@ func (s *Service) handleExecute(raw json.RawMessage) (any, error) {
 	}
 	defer s.active.Done()
 
-	cred, _, err := s.selectCredential(req)
+	cred, filename, err := s.selectCredential(req)
 	if err != nil {
 		return nil, err
 	}
@@ -832,6 +832,12 @@ func (s *Service) handleExecute(raw json.RawMessage) (any, error) {
 	parsed.Stream = false
 
 	payload, err := s.ExecuteNonStream(cred, parsed, req.HostCallbackID)
+	if err != nil && isAuthExpiredErr(err) {
+		if refreshed, changed, rerr := s.ForceRefreshCredential(cred, req.HostCallbackID); rerr == nil && changed {
+			_ = s.persistCredential(refreshed, filename)
+			payload, err = s.ExecuteNonStream(refreshed, parsed, req.HostCallbackID)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -862,7 +868,7 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 	if req.StreamID == "" {
 		return nil, fail(400, "invalid_request", "downstream stream_id is required")
 	}
-	cred, _, err := s.selectCredential(req)
+	cred, filename, err := s.selectCredential(req)
 	if err != nil {
 		return nil, err
 	}
@@ -889,6 +895,12 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 			}, nil)
 		}
 		streamErr := s.StreamToHost(cred, parsed, req.HostCallbackID, emit)
+		if !started && streamErr != nil && isAuthExpiredErr(streamErr) {
+			if refreshed, changed, rerr := s.ForceRefreshCredential(cred, req.HostCallbackID); rerr == nil && changed {
+				_ = s.persistCredential(refreshed, filename)
+				streamErr = s.StreamToHost(refreshed, parsed, req.HostCallbackID, emit)
+			}
+		}
 		if !started {
 			if streamErr == nil {
 				streamErr = fail(502, "stream_truncated", "upstream stream closed before emitting any output")

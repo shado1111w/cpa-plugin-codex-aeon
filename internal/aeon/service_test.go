@@ -1242,3 +1242,85 @@ func TestMultiTurnConvReuseAndWarmPool(t *testing.T) {
 	// Clean shutdown waits for any background replenish goroutine.
 	_, _ = svc.Handle("plugin.shutdown", nil)
 }
+
+func TestAutoForceRefreshAndRetryOn401(t *testing.T) {
+	dir := t.TempDir()
+	revokedAT := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(24 * time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-401-1",
+		},
+	})
+	freshAT := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(48 * time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-401-1",
+		},
+	})
+
+	fh := newFakeHost()
+	prewarmCalls := 0
+	fh.httpDo = func(method, reqURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+		if reqURL == OAuthTokenURL {
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"access_token":  freshAT,
+				"refresh_token": "rt_new_401",
+			})}, nil
+		}
+		var rpc struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			prewarmCalls++
+			if headers.Get("Authorization") == "Bearer "+revokedAT {
+				return hostHTTPResponse{StatusCode: 401, Body: mustJSON(map[string]any{
+					"error": map[string]any{"message": "Encountered invalidated oauth token for user, failing request", "code": "token_revoked"},
+				})}, nil
+			}
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"thread": map[string]any{"id": "thr_retry_ok"},
+			})}, nil
+		case RPCAddUserMessage:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"turn": map[string]any{"id": "turn_retry_ok"},
+			})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn_retry_ok", "itemId": "it_r", "delta": "RECOVERED"}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn_retry_ok", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "up_retry_ok", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nwarm_pool: false\n"),
+	}))
+	cred := Credential{Type: ProviderID, ID: "cred-401", AccessToken: revokedAT, RefreshToken: "rt_old_401", AccountID: "acct-401-1"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{
+		"Provider": ProviderID, "FileName": "cred-401.json", "RawJSON": mustJSON(cred),
+	}))
+
+	res, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-401", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai",
+		Payload:     mustJSON(map[string]any{"model": "gpt-6.2-sol", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatalf("expected 401 auto-refresh retry to succeed, got err: %v", err)
+	}
+	if prewarmCalls != 2 {
+		t.Fatalf("expected 2 Prewarm calls (401 + retried 200), got %d", prewarmCalls)
+	}
+	var out map[string]any
+	_ = json.Unmarshal(res.(ExecutorResponse).Payload, &out)
+	if asString(asMap(asMap(out["choices"].([]any)[0])["message"])["content"]) != "RECOVERED" {
+		t.Fatalf("unexpected retry output: %+v", out)
+	}
+}

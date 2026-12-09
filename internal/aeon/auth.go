@@ -605,6 +605,62 @@ func (s *Service) EnsureFreshCredential(c Credential, callbackID string) (Creden
 	return c, false, nil
 }
 
+// ForceRefreshCredential forces a token refresh via OAuth RT (preferred) or sessionToken after an upstream 401.
+// Returns changed=true only when upstream returned a strictly different access_token.
+func (s *Service) ForceRefreshCredential(c Credential, callbackID string) (Credential, bool, error) {
+	if c.RefreshToken == "" && c.SessionToken == "" {
+		return c, false, nil
+	}
+	oldAT := c.AccessToken
+	var refreshed Credential
+	var err error
+	if c.RefreshToken != "" {
+		refreshed, err = s.RefreshOAuthToken(c.RefreshToken, callbackID)
+	} else {
+		refreshed, err = s.RefreshSessionToken(c.SessionToken, callbackID)
+	}
+	if err != nil {
+		return c, false, err
+	}
+	if refreshed.AccessToken == "" || refreshed.AccessToken == oldAT {
+		return c, false, nil
+	}
+	c.AccessToken = refreshed.AccessToken
+	if refreshed.RefreshToken != "" {
+		c.RefreshToken = refreshed.RefreshToken
+	}
+	if refreshed.SessionToken != "" {
+		c.SessionToken = refreshed.SessionToken
+	}
+	if refreshed.IDToken != "" {
+		c.IDToken = refreshed.IDToken
+	}
+	if refreshed.AccountID != "" {
+		c.AccountID = refreshed.AccountID
+	}
+	if refreshed.Email != "" {
+		c.Email = refreshed.Email
+	}
+	if refreshed.Plan != "" {
+		c.Plan = refreshed.Plan
+	}
+	if refreshed.UserID != "" {
+		c.UserID = refreshed.UserID
+	}
+	c.ExpiresAt = refreshed.ExpiresAt
+	return c, true, nil
+}
+
+func isAuthExpiredErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := err.(*APIError); ok {
+		return apiErr.Status == 401 || apiErr.Code == "auth_expired"
+	}
+	return false
+}
+
 func (s *Service) readCPACodexAuth(authIndex string) (Credential, bool) {
 	var resp struct {
 		JSON json.RawMessage `json:"json"`

@@ -566,6 +566,16 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 		IncludeUsage:     true,
 	}
 	rawResp, err := s.ExecuteNonStream(cred, parsed, r.HostCallbackID)
+	if err != nil && isAuthExpiredErr(err) {
+		if refreshed, changed, rerr := s.ForceRefreshCredential(cred, r.HostCallbackID); rerr == nil && changed {
+			s.mu.RLock()
+			fn := s.authFiles[cred.ID]
+			s.mu.RUnlock()
+			_ = s.persistCredential(refreshed, fn)
+			cred = refreshed
+			rawResp, err = s.ExecuteNonStream(cred, parsed, r.HostCallbackID)
+		}
+	}
 	if err != nil {
 		return mgmtJSON(502, map[string]any{
 			"error":            err.Error(),
