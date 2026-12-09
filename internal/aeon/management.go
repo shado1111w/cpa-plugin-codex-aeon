@@ -136,6 +136,7 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 			SchedulingStrategy *string `json:"scheduling_strategy"`
 			PinnedCredentialID *string `json:"pinned_credential_id"`
 			ExposeSpeedModels  *bool   `json:"expose_speed_models"`
+			DirectUTLS         *bool   `json:"direct_utls"`
 			ReasoningSummary   *bool   `json:"reasoning_summary"`
 			WarmPool           *bool   `json:"warm_pool"`
 			TimeoutSeconds     *int    `json:"timeout_seconds"`
@@ -158,6 +159,9 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 		}
 		if patch.ExposeSpeedModels != nil {
 			cfg.ExposeSpeedModels = boolPtr(*patch.ExposeSpeedModels)
+		}
+		if patch.DirectUTLS != nil {
+			cfg.DirectUTLS = boolPtr(*patch.DirectUTLS)
 		}
 		if patch.ReasoningSummary != nil {
 			cfg.ReasoningSummary = *patch.ReasoningSummary

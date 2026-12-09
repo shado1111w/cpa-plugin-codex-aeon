@@ -455,8 +455,11 @@ func (s *Service) RefreshOAuthToken(refreshToken, callbackID string) (Credential
 		"refresh_token": rt,
 	})
 	resp, err := s.hostHTTPDo(callbackID, http.MethodPost, OAuthTokenURL, http.Header{
-		"Content-Type": []string{"application/json"},
-		"Accept":       []string{"application/json"},
+		"Content-Type":         []string{"application/json"},
+		"Accept":               []string{"application/json"},
+		"User-Agent":           []string{CodexUserAgent},
+		"Originator":           []string{CodexOriginator},
+		"X-OpenAI-Product-Sku": []string{CodexProductSKU},
 	}, body)
 	if err != nil {
 		return Credential{}, fail(502, "transient_transport", "OpenAI OAuth refresh transport error: "+err.Error())

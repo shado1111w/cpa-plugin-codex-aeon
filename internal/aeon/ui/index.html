@@ -197,6 +197,7 @@
       <div class="row" style="padding-top:16px;gap:14px">
         <label class="switch"><input id="cfgSummary" type="checkbox"> 返回思考摘要</label>
         <label class="switch"><input id="cfgSpeedModels" type="checkbox"> 模型列表暴露 -fast / -ultrafast 快捷模型</label>
+        <label class="switch"><input id="cfgDirectUTLS" type="checkbox"> 启用 Chrome/Electron uTLS 指纹</label>
       </div>
     </div>
 
@@ -497,6 +498,7 @@
       document.getElementById('cfgTier').value = cfg.default_service_tier || '';
       document.getElementById('cfgSummary').checked = !!cfg.reasoning_summary;
       document.getElementById('cfgSpeedModels').checked = cfg.expose_speed_models !== false;
+      document.getElementById('cfgDirectUTLS').checked = cfg.direct_utls !== false;
 
       const syncBadge = document.getElementById('modelSyncBadge');
       if (syncBadge) {
@@ -654,6 +656,7 @@
           default_service_tier: document.getElementById('cfgTier').value,
           reasoning_summary: document.getElementById('cfgSummary').checked,
           expose_speed_models: document.getElementById('cfgSpeedModels').checked,
+          direct_utls: document.getElementById('cfgDirectUTLS').checked,
         }),
       });
       await api('/models', { method: 'PUT', body: JSON.stringify({ models: currentModels }) });

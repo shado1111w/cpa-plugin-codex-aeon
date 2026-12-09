@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -211,7 +212,7 @@ func TestAutoImportCPACodexAndRTExchange(t *testing.T) {
 
 	svc := NewService()
 	svc.SetHost(fh.call)
-	cfgYAML := "data_dir: " + filepath.Join(dir, "data") + "\nauto_import_cpa_codex: false\n"
+	cfgYAML := "data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"
 	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{"config_yaml": []byte(cfgYAML)})); err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +324,7 @@ func TestThinkingEffortAndMultiProtocolExecution(t *testing.T) {
 	svc := NewService()
 	svc.SetHost(fh.call)
 	_, err := svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nauto_import_local: false\nauto_import_cpa_codex: false\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -508,7 +509,7 @@ func TestClaudeProtocolAndDynamicToolCallContinuation(t *testing.T) {
 	svc := NewService()
 	svc.SetHost(fh.call)
 	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nauto_import_local: false\nauto_import_cpa_codex: false\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
 	}))
 	cred := Credential{Type: ProviderID, ID: "cred-tool", AccessToken: at, AccountID: "acct-tool-1"}
 	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{
@@ -656,7 +657,7 @@ func TestDynamicModelsAndEffortCeilingClamping(t *testing.T) {
 	svc := NewService()
 	svc.SetHost(fh.call)
 	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
 	}))
 	// User customizes gpt-6.2-sol (disabled + max_effort=high) before sync.
 	curCfg := svc.getConfig()
@@ -712,7 +713,7 @@ func TestMultiAccountSchedulingAndTestNo401(t *testing.T) {
 	fh := newFakeHost()
 	svc.SetHost(fh.call)
 	_, err := svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -855,7 +856,7 @@ func TestOAuthPKCEAndSessionTokenRefresh(t *testing.T) {
 	svc := NewService()
 	svc.SetHost(fh.call)
 	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -1016,7 +1017,7 @@ func TestFastAndUltraFastModelVariants(t *testing.T) {
 	svc := NewService()
 	svc.SetHost(fh.call)
 	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -1148,7 +1149,7 @@ func TestMultiTurnConvReuseAndWarmPool(t *testing.T) {
 	svc := NewService()
 	svc.SetHost(fh.call)
 	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nwarm_pool: true\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nwarm_pool: true\ndirect_utls: false\n"),
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -1300,7 +1301,7 @@ func TestAutoForceRefreshAndRetryOn401(t *testing.T) {
 	svc := NewService()
 	svc.SetHost(fh.call)
 	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
-		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nwarm_pool: false\n"),
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nwarm_pool: false\ndirect_utls: false\n"),
 	}))
 	cred := Credential{Type: ProviderID, ID: "cred-401", AccessToken: revokedAT, RefreshToken: "rt_old_401", AccountID: "acct-401-1"}
 	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{
@@ -1322,5 +1323,110 @@ func TestAutoForceRefreshAndRetryOn401(t *testing.T) {
 	_ = json.Unmarshal(res.(ExecutorResponse).Payload, &out)
 	if asString(asMap(asMap(out["choices"].([]any)[0])["message"])["content"]) != "RECOVERED" {
 		t.Fatalf("unexpected retry output: %+v", out)
+	}
+}
+
+func TestUTLSTransportAndDesktopOAuthHeaders(t *testing.T) {
+	// 1. Real TLS + HTTP/2 server exercised via uTLS (HelloChrome_Auto) for both unary and streaming requests.
+	var mu sync.Mutex
+	var seenProto, seenUA, seenOriginator, seenSKU string
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenProto = r.Proto
+		seenUA = r.Header.Get("User-Agent")
+		seenOriginator = r.Header.Get("originator")
+		seenSKU = r.Header.Get("X-OpenAI-Product-Sku")
+		mu.Unlock()
+
+		if r.URL.Path == "/stream" {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("{\"line\":1}\n{\"line\":2}\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	svc := NewService()
+	svc.utls.insecureTest = true
+
+	hdrs := buildASBHeaders(Credential{AccessToken: "tok_demo", AccountID: "acct_1"}, "application/json")
+	resp, err := svc.hostHTTPDo("", http.MethodPost, srv.URL+"/grpc", hdrs, []byte(`{"ping":true}`))
+	if err != nil {
+		t.Fatalf("uTLS unary failed: %v", err)
+	}
+	if resp.StatusCode != 200 || !strings.Contains(string(resp.Body), `"ok":true`) {
+		t.Fatalf("unexpected uTLS unary response: %d %s", resp.StatusCode, string(resp.Body))
+	}
+	mu.Lock()
+	if seenProto != "HTTP/2.0" || seenUA != CodexUserAgent || seenOriginator != CodexOriginator || seenSKU != CodexProductSKU {
+		mu.Unlock()
+		t.Fatalf("unexpected uTLS wire headers: proto=%q ua=%q orig=%q sku=%q", seenProto, seenUA, seenOriginator, seenSKU)
+	}
+	mu.Unlock()
+
+	// Verify uTLS streaming + clean close
+	openRes, err := svc.hostHTTPDoStream("", http.MethodPost, srv.URL+"/stream", hdrs, []byte(`{}`))
+	if err != nil {
+		t.Fatalf("uTLS stream open failed: %v", err)
+	}
+	if !strings.HasPrefix(openRes.StreamID, "utls-") || openRes.StatusCode != 200 {
+		t.Fatalf("unexpected uTLS stream open: %+v", openRes)
+	}
+	var streamed strings.Builder
+	for {
+		ch, rerr := svc.hostHTTPStreamRead(openRes.StreamID)
+		if len(ch.Payload) > 0 {
+			streamed.Write(ch.Payload)
+		}
+		if rerr != nil {
+			t.Fatalf("uTLS stream read error: %v", rerr)
+		}
+		if ch.Done {
+			break
+		}
+	}
+	svc.hostHTTPStreamClose(openRes.StreamID)
+	if !strings.Contains(streamed.String(), `"line":2`) {
+		t.Fatalf("unexpected uTLS streamed body: %q", streamed.String())
+	}
+
+	// 2. Verify OAuth RefreshOAuthToken and ExchangeOAuthCode send Codex Desktop UA + originator (never Go-http-client).
+	dir := t.TempDir()
+	fh := newFakeHost()
+	var oauthHeaders []http.Header
+	fh.httpDo = func(method, reqURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+		oauthHeaders = append(oauthHeaders, headers.Clone())
+		at := makeFakeJWT(map[string]any{"exp": float64(time.Now().Add(time.Hour).Unix())})
+		return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"access_token": at, "refresh_token": "rt_next"})}, nil
+	}
+	svc2 := NewService()
+	svc2.SetHost(fh.call)
+	_, _ = svc2.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
+	}))
+	if _, err := svc2.RefreshOAuthToken("rt_old", ""); err != nil {
+		t.Fatal(err)
+	}
+	sess, _, err := svc2.oauth.start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc2.ExchangeOAuthCode("http://localhost:1455/auth/callback?code=c1&state="+sess.state, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(oauthHeaders) != 2 {
+		t.Fatalf("expected 2 OAuth HTTP calls, got %d", len(oauthHeaders))
+	}
+	for i, h := range oauthHeaders {
+		if h.Get("User-Agent") != CodexUserAgent || h.Get("originator") != CodexOriginator {
+			t.Fatalf("OAuth call %d missing Codex Desktop headers: ua=%q orig=%q", i, h.Get("User-Agent"), h.Get("originator"))
+		}
 	}
 }

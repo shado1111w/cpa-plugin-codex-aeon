@@ -160,6 +160,7 @@ type Config struct {
 	SchedulingStrategy string        `json:"scheduling_strategy" yaml:"scheduling_strategy"`
 	PinnedCredentialID string        `json:"pinned_credential_id" yaml:"pinned_credential_id"`
 	ExposeSpeedModels  *bool         `json:"expose_speed_models,omitempty" yaml:"expose_speed_models,omitempty"`
+	DirectUTLS         *bool         `json:"direct_utls,omitempty" yaml:"direct_utls,omitempty"`
 	ReasoningSummary   bool          `json:"reasoning_summary" yaml:"reasoning_summary"`
 	WarmPool           bool          `json:"warm_pool" yaml:"warm_pool"`
 	TimeoutSeconds     int           `json:"timeout_seconds" yaml:"timeout_seconds"`
@@ -175,6 +176,13 @@ func (c Config) SpeedModelsEnabled() bool {
 	return *c.ExposeSpeedModels
 }
 
+func (c Config) DirectUTLSEnabled() bool {
+	if c.DirectUTLS == nil {
+		return true
+	}
+	return *c.DirectUTLS
+}
+
 func DefaultConfig() Config {
 	return Config{
 		DataDir:            "plugins/codex-aeon-data",
@@ -184,6 +192,7 @@ func DefaultConfig() Config {
 		SchedulingStrategy: StrategyRoundRobin,
 		PinnedCredentialID: "",
 		ExposeSpeedModels:  boolPtr(true),
+		DirectUTLS:         boolPtr(true),
 		ReasoningSummary:   true,
 		WarmPool:           true,
 		TimeoutSeconds:     300,

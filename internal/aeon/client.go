@@ -2,11 +2,13 @@ package aeon
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -33,10 +35,27 @@ type hostHTTPStreamRead struct {
 	Done    bool   `json:"done"`
 }
 
-func (s *Service) hostHTTPDo(callbackID, method, url string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+func (s *Service) httpTimeout() time.Duration {
+	sec := s.getConfig().TimeoutSeconds
+	if sec <= 0 {
+		sec = 300
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (s *Service) hostHTTPDo(callbackID, method, rawURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+	return s.hostHTTPDoWithProxy(callbackID, method, rawURL, headers, body, "")
+}
+
+func (s *Service) hostHTTPDoWithProxy(callbackID, method, rawURL string, headers http.Header, body []byte, proxyURL string) (hostHTTPResponse, error) {
+	if s.getConfig().DirectUTLSEnabled() && s.utls != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), s.httpTimeout())
+		defer cancel()
+		return s.utls.doUnary(ctx, method, rawURL, headers, body, proxyURL)
+	}
 	req := map[string]any{
 		"method":  method,
-		"url":     url,
+		"url":     rawURL,
 		"headers": headers,
 		"body":    body,
 	}
@@ -50,10 +69,36 @@ func (s *Service) hostHTTPDo(callbackID, method, url string, headers http.Header
 	return resp, nil
 }
 
-func (s *Service) hostHTTPDoStream(callbackID, method, url string, headers http.Header, body []byte) (hostHTTPStreamOpen, error) {
+func (s *Service) hostHTTPDoStream(callbackID, method, rawURL string, headers http.Header, body []byte) (hostHTTPStreamOpen, error) {
+	return s.hostHTTPDoStreamWithProxy(callbackID, method, rawURL, headers, body, "")
+}
+
+func (s *Service) hostHTTPDoStreamWithProxy(callbackID, method, rawURL string, headers http.Header, body []byte, proxyURL string) (hostHTTPStreamOpen, error) {
+	if s.getConfig().DirectUTLSEnabled() && s.utls != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), s.httpTimeout())
+		status, hdrs, handle, err := s.utls.openStream(ctx, method, rawURL, headers, body, proxyURL)
+		if err != nil {
+			cancel()
+			return hostHTTPStreamOpen{}, err
+		}
+		origCancel := handle.cancel
+		handle.cancel = func() {
+			origCancel()
+			cancel()
+		}
+		sid := "utls-" + randHex(8)
+		s.utlsStreamsMu.Lock()
+		s.utlsStreams[sid] = handle
+		s.utlsStreamsMu.Unlock()
+		return hostHTTPStreamOpen{
+			StatusCode: status,
+			Headers:    hdrs,
+			StreamID:   sid,
+		}, nil
+	}
 	req := map[string]any{
 		"method":  method,
-		"url":     url,
+		"url":     rawURL,
 		"headers": headers,
 		"body":    body,
 	}
@@ -71,6 +116,26 @@ func (s *Service) hostHTTPDoStream(callbackID, method, url string, headers http.
 }
 
 func (s *Service) hostHTTPStreamRead(streamID string) (hostHTTPStreamRead, error) {
+	if strings.HasPrefix(streamID, "utls-") {
+		s.utlsStreamsMu.Lock()
+		h := s.utlsStreams[streamID]
+		s.utlsStreamsMu.Unlock()
+		if h == nil {
+			return hostHTTPStreamRead{Done: true}, nil
+		}
+		buf := make([]byte, 32*1024)
+		n, err := h.body.Read(buf)
+		if n > 0 {
+			return hostHTTPStreamRead{Payload: buf[:n]}, nil
+		}
+		if err == io.EOF {
+			return hostHTTPStreamRead{Done: true}, nil
+		}
+		if err != nil {
+			return hostHTTPStreamRead{Error: err.Error()}, err
+		}
+		return hostHTTPStreamRead{}, nil
+	}
 	var chunk hostHTTPStreamRead
 	if err := s.call("host.http.stream_read", map[string]any{"stream_id": streamID}, &chunk); err != nil {
 		return hostHTTPStreamRead{}, err
@@ -82,7 +147,34 @@ func (s *Service) hostHTTPStreamClose(streamID string) {
 	if streamID == "" {
 		return
 	}
+	if strings.HasPrefix(streamID, "utls-") {
+		s.utlsStreamsMu.Lock()
+		h := s.utlsStreams[streamID]
+		delete(s.utlsStreams, streamID)
+		s.utlsStreamsMu.Unlock()
+		if h != nil {
+			h.cancel()
+			_ = h.body.Close()
+		}
+		return
+	}
 	_ = s.call("host.http.stream_close", map[string]any{"stream_id": streamID}, nil)
+}
+
+func (s *Service) closeAllUTLSStreams() {
+	s.utlsStreamsMu.Lock()
+	handles := make([]*utlsStreamHandle, 0, len(s.utlsStreams))
+	for k, h := range s.utlsStreams {
+		handles = append(handles, h)
+		delete(s.utlsStreams, k)
+	}
+	s.utlsStreamsMu.Unlock()
+	for _, h := range handles {
+		if h != nil {
+			h.cancel()
+			_ = h.body.Close()
+		}
+	}
 }
 
 func buildASBHeaders(cred Credential, accept string) http.Header {
@@ -91,7 +183,7 @@ func buildASBHeaders(cred Credential, accept string) http.Header {
 		"Accept":               []string{accept},
 		"Authorization":        []string{"Bearer " + cred.AccessToken},
 		"X-OpenAI-Product-Sku": []string{CodexProductSKU},
-		"originator":           []string{CodexOriginator},
+		"Originator":           []string{CodexOriginator},
 		"User-Agent":           []string{CodexUserAgent},
 	}
 	if cred.AccountID != "" {
@@ -120,7 +212,7 @@ func (s *Service) CallASBUnary(callbackID, method string, request any, cred Cred
 		"method":  method,
 		"request": request,
 	})
-	resp, err := s.hostHTTPDo(callbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/json"), payload)
+	resp, err := s.hostHTTPDoWithProxy(callbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/json"), payload, cred.ProxyURL)
 	if err != nil {
 		return nil, fail(502, "transient_transport", fmt.Sprintf("ASB %s transport error: %v", method, err))
 	}
@@ -852,7 +944,7 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 			"method":  RPCAttach,
 			"request": map[string]any{"threadId": threadID},
 		})
-		attachOpen, err := s.hostHTTPDoStream(opts.CallbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/x-ndjson"), attachBody)
+		attachOpen, err := s.hostHTTPDoStreamWithProxy(opts.CallbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/x-ndjson"), attachBody, cred.ProxyURL)
 		if err != nil {
 			return false, false, fail(502, "transient_transport", "ASB ThreadService/Attach failed: "+err.Error())
 		}
@@ -981,7 +1073,7 @@ func (s *Service) runResumedToolTurn(cred Credential, opts AeonExecOptions, pend
 		"method":  RPCAttach,
 		"request": map[string]any{"threadId": pending.threadID},
 	})
-	attachOpen, err := s.hostHTTPDoStream(opts.CallbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/x-ndjson"), attachBody)
+	attachOpen, err := s.hostHTTPDoStreamWithProxy(opts.CallbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/x-ndjson"), attachBody, cred.ProxyURL)
 	if err != nil {
 		return false, err
 	}

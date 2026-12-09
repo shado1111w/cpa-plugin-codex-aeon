@@ -163,8 +163,11 @@ func (s *Service) ExchangeOAuthCode(callbackInput, fallbackState, label, callbac
 		"code_verifier": {sess.codeVerifier},
 	}
 	resp, err := s.hostHTTPDo(callbackID, http.MethodPost, OAuthTokenURL, http.Header{
-		"Content-Type": []string{"application/x-www-form-urlencoded"},
-		"Accept":       []string{"application/json"},
+		"Content-Type":         []string{"application/x-www-form-urlencoded"},
+		"Accept":               []string{"application/json"},
+		"User-Agent":           []string{CodexUserAgent},
+		"Originator":           []string{CodexOriginator},
+		"X-OpenAI-Product-Sku": []string{CodexProductSKU},
 	}, []byte(form.Encode()))
 	if err != nil {
 		s.oauth.restore(sess)

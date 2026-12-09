@@ -34,6 +34,9 @@ type Service struct {
 	sessions      *sessionManager
 	scheduler     *accountScheduler
 	oauth         *oauthManager
+	utls          *utlsClient
+	utlsStreamsMu sync.Mutex
+	utlsStreams   map[string]*utlsStreamHandle
 	modelSyncMu   sync.Mutex
 	lastModelSync time.Time
 }
@@ -41,13 +44,15 @@ type Service struct {
 func NewService() *Service {
 	cfg := DefaultConfig()
 	return &Service{
-		cfg:       cfg,
-		creds:     map[string]Credential{},
-		authFiles: map[string]string{},
-		revoked:   map[string]bool{},
-		sessions:  newSessionManager(),
-		scheduler: newAccountScheduler(),
-		oauth:     newOAuthManager(),
+		cfg:         cfg,
+		creds:       map[string]Credential{},
+		authFiles:   map[string]string{},
+		revoked:     map[string]bool{},
+		sessions:    newSessionManager(),
+		scheduler:   newAccountScheduler(),
+		oauth:       newOAuthManager(),
+		utls:        newUTLSClient(),
+		utlsStreams: map[string]*utlsStreamHandle{},
 	}
 }
 
@@ -102,6 +107,7 @@ func (s *Service) Handle(method string, raw json.RawMessage) (any, error) {
 		s.mu.Lock()
 		s.stopped = true
 		s.mu.Unlock()
+		s.closeAllUTLSStreams()
 		s.active.Wait()
 		return map[string]any{}, nil
 
@@ -269,6 +275,10 @@ func applyPluginConfigYAML(cfg *Config, raw []byte) {
 		case "expose_speed_models", "expose-speed-models":
 			if b, err := strconv.ParseBool(val); err == nil {
 				cfg.ExposeSpeedModels = boolPtr(b)
+			}
+		case "direct_utls", "direct-utls":
+			if b, err := strconv.ParseBool(val); err == nil {
+				cfg.DirectUTLS = boolPtr(b)
 			}
 		case "reasoning_summary", "reasoning-summary":
 			if b, err := strconv.ParseBool(val); err == nil {
