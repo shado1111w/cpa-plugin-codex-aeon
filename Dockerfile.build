@@ -1,0 +1,8 @@
+FROM golang:1.25 AS builder
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=1 go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o /out/codex-aeon.so ./cmd/codexaeon \
+    && rm -f /out/codex-aeon.h
+
+FROM scratch AS export
+COPY --from=builder /out/codex-aeon.so /codex-aeon.so

@@ -1,0 +1,1230 @@
+package aeon
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func makeFakeJWT(claims map[string]any) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	pay := base64.RawURLEncoding.EncodeToString(mustJSON(claims))
+	return hdr + "." + pay + ".sig"
+}
+
+type fakeHost struct {
+	mu           sync.Mutex
+	savedAuths   map[string][]byte
+	cpaCodexAuth map[string][]byte
+	httpDo       func(method, url string, headers http.Header, body []byte) (hostHTTPResponse, error)
+	streamOpen   func(method, url string, headers http.Header, body []byte) (string, [][]byte, error)
+	streams      map[string][][]byte
+	emitted      map[string][][]byte
+	closed       map[string]string
+}
+
+func newFakeHost() *fakeHost {
+	return &fakeHost{
+		savedAuths:   map[string][]byte{},
+		cpaCodexAuth: map[string][]byte{},
+		streams:      map[string][][]byte{},
+		emitted:      map[string][][]byte{},
+		closed:       map[string]string{},
+	}
+}
+
+func (f *fakeHost) call(method string, in, out any) error {
+	rawIn := mustJSON(in)
+	var m map[string]any
+	_ = json.Unmarshal(rawIn, &m)
+
+	switch method {
+	case "host.auth.save":
+		name := asString(m["name"])
+		rawJSON, _ := json.Marshal(m["json"])
+		f.mu.Lock()
+		f.savedAuths[name] = rawJSON
+		f.mu.Unlock()
+		if out != nil {
+			_ = json.Unmarshal(mustJSON(map[string]any{"name": name, "path": "/tmp/auths/" + name}), out)
+		}
+		return nil
+
+	case "host.auth.list":
+		f.mu.Lock()
+		var files []map[string]any
+		for idx := range f.cpaCodexAuth {
+			files = append(files, map[string]any{
+				"id":         idx,
+				"auth_index": idx,
+				"name":       idx + ".json",
+				"provider":   "codex",
+				"type":       "codex",
+			})
+		}
+		f.mu.Unlock()
+		if out != nil {
+			_ = json.Unmarshal(mustJSON(map[string]any{"files": files}), out)
+		}
+		return nil
+
+	case "host.auth.get":
+		idx := asString(m["auth_index"])
+		f.mu.Lock()
+		raw := f.cpaCodexAuth[idx]
+		f.mu.Unlock()
+		if out != nil {
+			_ = json.Unmarshal(mustJSON(map[string]any{"auth_index": idx, "json": json.RawMessage(raw)}), out)
+		}
+		return nil
+
+	case "host.http.do":
+		var req struct {
+			Method  string      `json:"method"`
+			URL     string      `json:"url"`
+			Headers http.Header `json:"headers"`
+			Body    []byte      `json:"body"`
+		}
+		_ = json.Unmarshal(rawIn, &req)
+		resp, err := f.httpDo(req.Method, req.URL, req.Headers, req.Body)
+		if err != nil {
+			return err
+		}
+		if out != nil {
+			_ = json.Unmarshal(mustJSON(resp), out)
+		}
+		return nil
+
+	case "host.http.do_stream":
+		var req struct {
+			Method  string      `json:"method"`
+			URL     string      `json:"url"`
+			Headers http.Header `json:"headers"`
+			Body    []byte      `json:"body"`
+		}
+		_ = json.Unmarshal(rawIn, &req)
+		sid, chunks, err := f.streamOpen(req.Method, req.URL, req.Headers, req.Body)
+		if err != nil {
+			return err
+		}
+		f.mu.Lock()
+		f.streams[sid] = chunks
+		f.mu.Unlock()
+		if out != nil {
+			_ = json.Unmarshal(mustJSON(hostHTTPStreamOpen{
+				StatusCode: 200,
+				Headers:    http.Header{"Content-Type": []string{"application/x-ndjson"}},
+				StreamID:   sid,
+			}), out)
+		}
+		return nil
+
+	case "host.http.stream_read":
+		sid := asString(m["stream_id"])
+		f.mu.Lock()
+		chunks := f.streams[sid]
+		var res hostHTTPStreamRead
+		if len(chunks) == 0 {
+			res.Done = true
+		} else {
+			res.Payload = chunks[0]
+			f.streams[sid] = chunks[1:]
+		}
+		f.mu.Unlock()
+		if out != nil {
+			_ = json.Unmarshal(mustJSON(res), out)
+		}
+		return nil
+
+	case "host.http.stream_close":
+		return nil
+
+	case "host.stream.emit":
+		var req struct {
+			StreamID string `json:"stream_id"`
+			Payload  []byte `json:"payload"`
+		}
+		_ = json.Unmarshal(rawIn, &req)
+		f.mu.Lock()
+		f.emitted[req.StreamID] = append(f.emitted[req.StreamID], append([]byte(nil), req.Payload...))
+		f.mu.Unlock()
+		return nil
+
+	case "host.stream.close":
+		sid := asString(m["stream_id"])
+		f.mu.Lock()
+		f.closed[sid] = asString(m["error"])
+		f.mu.Unlock()
+		return nil
+	}
+	return nil
+}
+
+func TestAutoImportCPACodexAndRTExchange(t *testing.T) {
+	dir := t.TempDir()
+	atCPA := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(2 * time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-cpa-2",
+			"chatgpt_plan_type":  "pro",
+		},
+		"https://api.openai.com/profile": map[string]any{
+			"email": "cpa@example.com",
+		},
+	})
+	atFromRT := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(3 * time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-rt-3",
+			"chatgpt_plan_type":  "team",
+		},
+		"https://api.openai.com/profile": map[string]any{
+			"email": "rt-only@example.com",
+		},
+	})
+
+	fh := newFakeHost()
+	fh.cpaCodexAuth["codex-idx-1"] = mustJSON(map[string]any{
+		"access_token":  atCPA,
+		"refresh_token": "rt_cpa_secret",
+		"email":         "cpa@example.com",
+		"account_id":    "acct-cpa-2",
+	})
+	fh.httpDo = func(method, url string, _ http.Header, _ []byte) (hostHTTPResponse, error) {
+		if url == OAuthTokenURL {
+			return hostHTTPResponse{
+				StatusCode: 200,
+				Body: mustJSON(map[string]any{
+					"access_token":  atFromRT,
+					"refresh_token": "rt_rotated_3",
+				}),
+			}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	cfgYAML := "data_dir: " + filepath.Join(dir, "data") + "\nauto_import_cpa_codex: false\n"
+	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{"config_yaml": []byte(cfgYAML)})); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CPA Codex import
+	imp, skip, errs := svc.ImportFromCPACodex("")
+	if imp != 1 || skip != 0 || len(errs) != 0 {
+		t.Fatalf("cpa codex import got imp=%d skip=%d errs=%v", imp, skip, errs)
+	}
+
+	// 2. RT-only manual import via Management API
+	respAny, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementAPIBase + "/credentials",
+		Body:   mustJSON(map[string]any{"raw": "rt_only_input_token_123456"}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := respAny.(ManagementResponse)
+	if resp.StatusCode != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.StatusCode, string(resp.Body))
+	}
+
+	if got := len(svc.listCredentialsSorted()); got != 2 {
+		t.Fatalf("expected 2 credentials, got %d", got)
+	}
+
+	// 3. ChatGPT /api/auth/session camelCase JSON (WARNING_BANNER + accessToken)
+	sessionJSON := mustJSON(map[string]any{
+		"WARNING_BANNER": "do not share",
+		"user":           map[string]any{"email": "session@example.com"},
+		"accessToken":    atCPA,
+	})
+	parsedSession, err := ParseFlexibleImport(string(sessionJSON), "", "", "")
+	if err != nil || len(parsedSession) != 1 || parsedSession[0].AccessToken != atCPA {
+		t.Fatalf("failed to parse ChatGPT session JSON: creds=%+v err=%v", parsedSession, err)
+	}
+
+	// 4. Dot-style refresh token (rt.1....)
+	parsedRT, err := ParseFlexibleImport("rt.1.AbCdEfGhIjKlMnOpQrStUvWxYz", "", "", "")
+	if err != nil || len(parsedRT) != 1 || parsedRT[0].RefreshToken != "rt.1.AbCdEfGhIjKlMnOpQrStUvWxYz" || parsedRT[0].AccessToken != "" {
+		t.Fatalf("failed to parse rt.1 refresh token: creds=%+v err=%v", parsedRT, err)
+	}
+
+	// 5. Broken JSON must fail clearly rather than producing garbage tokens
+	if _, err := ParseFlexibleImport(`{"WARNING_BANNER": "broken`, "", "", ""); err == nil {
+		t.Fatalf("expected error for broken JSON")
+	}
+}
+
+func TestThinkingEffortAndMultiProtocolExecution(t *testing.T) {
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-exec-1",
+		},
+	})
+
+	fh := newFakeHost()
+	var seenAddReq map[string]any
+	fh.httpDo = func(method, reqURL string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method  string         `json:"method"`
+			Request map[string]any `json:"request"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"thread":      map[string]any{"id": "thr_test_1"},
+				"serviceTier": map[string]any{"string": "fast"},
+			})}, nil
+		case RPCAddUserMessage:
+			seenAddReq = rpc.Request
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"turn": map[string]any{"id": "turn_1"},
+			})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemReasoningSummaryTextDelta": map[string]any{"params": map[string]any{"turnId": "turn_1", "delta": "thinking..."}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn_1", "itemId": "it_1", "delta": "Hello"}}}}})),
+			// itemCompleted includes tail " world" to verify codex-sub2api style tail slicing without duplication.
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemCompleted": map[string]any{"params": map[string]any{"turnId": "turn_1", "item": map[string]any{"agentMessage": map[string]any{"id": "it_1", "text": "Hello world"}}}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"threadTokenUsageUpdated": map[string]any{"params": map[string]any{"tokenUsage": map[string]any{"last": map[string]any{"inputTokens": 12, "outputTokens": 5, "totalTokens": 17}}}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn_1", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "up_stream_1", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, err := svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nauto_import_local: false\nauto_import_cpa_codex: false\n"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Register credential via auth.parse
+	cred := Credential{Type: ProviderID, ID: "cred-1", AccessToken: at, AccountID: "acct-exec-1"}
+	parseRes, err := svc.Handle("auth.parse", mustJSON(map[string]any{
+		"Provider": ProviderID,
+		"FileName": "cred-1.json",
+		"RawJSON":  mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handled, _ := parseRes.(map[string]any)["Handled"].(bool); !handled {
+		t.Fatalf("expected Handled=true")
+	}
+
+	// Verify thinking.apply rewrites reasoning_effort
+	thinkRes, err := svc.Handle("thinking.apply", mustJSON(map[string]any{
+		"Provider": ProviderID,
+		"Model":    map[string]any{"ID": "gpt-6.2-sol", "Thinking": map[string]any{"Levels": []string{"low", "medium", "high", "xhigh", "max", "ultra"}}},
+		"Config":   map[string]any{"Mode": "level", "Level": "ultra"},
+		"Body":     []byte(`{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hi"}]}`),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var thinkOut map[string]any
+	_ = json.Unmarshal(thinkRes.(map[string]any)["Body"].([]byte), &thinkOut)
+	if thinkOut["reasoning_effort"] != "ultra" {
+		t.Fatalf("expected reasoning_effort=ultra, got %v", thinkOut["reasoning_effort"])
+	}
+
+	// 1. Execute non-stream OpenAI Chat with model(xhigh) suffix
+	execRes, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID:       "cred-1",
+		AuthProvider: ProviderID,
+		Model:        "gpt-6.2-sol(xhigh)",
+		Format:       "openai",
+		Payload:      mustJSON(map[string]any{"model": "gpt-6.2-sol(xhigh)", "messages": []any{map[string]any{"role": "user", "content": "Say hi"}}}),
+		StorageJSON:  mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenAddReq["effort"] != "xhigh" || seenAddReq["model"] != "gpt-6.2-sol" {
+		t.Fatalf("unexpected AddUserMessage request: %+v", seenAddReq)
+	}
+	var chatOut map[string]any
+	_ = json.Unmarshal(execRes.(ExecutorResponse).Payload, &chatOut)
+	msg := asMap(asMap(chatOut["choices"].([]any)[0])["message"])
+	if msg["content"] != "Hello world" || msg["reasoning_content"] != "thinking..." {
+		t.Fatalf("unexpected chat output: %+v", msg)
+	}
+
+	// 2. Execute streaming OpenAI Responses
+	_, err = svc.Handle("executor.execute_stream", mustJSON(ExecutorRequest{
+		AuthID:       "cred-1",
+		AuthProvider: ProviderID,
+		Model:        "gpt-6.2-sol",
+		Format:       "openai-response",
+		Stream:       true,
+		StreamID:     "down_1",
+		Payload:      mustJSON(map[string]any{"model": "gpt-6.2-sol", "input": "hi", "reasoning": map[string]any{"effort": "ultra"}, "stream": true}),
+		StorageJSON:  mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait briefly for goroutine to emit & close.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fh.mu.Lock()
+		_, isClosed := fh.closed["down_1"]
+		fh.mu.Unlock()
+		if isClosed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fh.mu.Lock()
+	var joined strings.Builder
+	for _, c := range fh.emitted["down_1"] {
+		joined.Write(c)
+	}
+	closeErr := fh.closed["down_1"]
+	fh.mu.Unlock()
+	if closeErr != "" {
+		t.Fatalf("unexpected stream close error: %s", closeErr)
+	}
+	streamText := joined.String()
+	if !strings.Contains(streamText, "event: response.reasoning_summary_text.delta") ||
+		!strings.Contains(streamText, "event: response.output_text.delta") ||
+		!strings.Contains(streamText, `"Hello world"`) ||
+		!strings.Contains(streamText, "event: response.completed") {
+		t.Fatalf("unexpected responses SSE output:\n%s", streamText)
+	}
+
+	// 3. Verify CPAMC Console UI route serves HTML
+	regRes, err := svc.Handle("management.register", mustJSON(map[string]any{
+		"BasePath":         "/v0/management",
+		"ResourceBasePath": "/v0/resource/plugins/codex-aeon",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(regRes.(map[string]any)["resources"].([]map[string]string)) != 1 {
+		t.Fatalf("expected 1 CPAMC resource route")
+	}
+	uiRes, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodGet,
+		Path:   "/v0/resource/plugins/codex-aeon/console",
+		Query:  url.Values{},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiResp := uiRes.(ManagementResponse)
+	if uiResp.StatusCode != 200 || !strings.Contains(string(uiResp.Body), "Codex Aeon") || !strings.Contains(string(uiResp.Body), managementAPIBase) {
+		t.Fatalf("unexpected console response: status=%d", uiResp.StatusCode)
+	}
+}
+
+func TestClaudeProtocolAndDynamicToolCallContinuation(t *testing.T) {
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-tool-1",
+		},
+	})
+
+	fh := newFakeHost()
+	var respondedToolOutput string
+	callRound := 0
+	fh.httpDo = func(method, reqURL string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method  string         `json:"method"`
+			Request map[string]any `json:"request"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"thread": map[string]any{"id": "thr_tool_1"},
+			})}, nil
+		case RPCAddUserMessage:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"turn": map[string]any{"id": "turn_tool_1"},
+			})}, nil
+		case RPCRespondServerRequest:
+			respondedToolOutput = string(mustJSON(rpc.Request))
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		callRound++
+		if callRound == 1 {
+			lines := []string{
+				string(mustJSON(map[string]any{"result": map[string]any{"serverRequest": map[string]any{"itemToolCall": map[string]any{
+					"id": map[string]any{"string": "req_42"},
+					"params": map[string]any{
+						"turnId":    "turn_tool_1",
+						"callId":    "call_weather_1",
+						"tool":      "get_weather",
+						"arguments": map[string]any{"city": "Tokyo"},
+					},
+				}}}})),
+			}
+			return "up_tool_1", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+		}
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn_tool_1", "itemId": "it_2", "delta": "Sunny 24C"}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn_tool_1", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "up_tool_2", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nauto_import_local: false\nauto_import_cpa_codex: false\n"),
+	}))
+	cred := Credential{Type: ProviderID, ID: "cred-tool", AccessToken: at, AccountID: "acct-tool-1"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{
+		"Provider": ProviderID, "FileName": "cred-tool.json", "RawJSON": mustJSON(cred),
+	}))
+
+	// Round 1: Anthropic Messages request with tool -> expects tool_use response
+	res1, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-tool", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "claude",
+		Payload: mustJSON(map[string]any{
+			"model": "gpt-6.2-sol",
+			"tools": []any{map[string]any{"name": "get_weather", "input_schema": map[string]any{"type": "object"}}},
+			"messages": []any{map[string]any{"role": "user", "content": "Weather in Tokyo?"}},
+		}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claude1 map[string]any
+	_ = json.Unmarshal(res1.(ExecutorResponse).Payload, &claude1)
+	if claude1["stop_reason"] != "tool_use" {
+		t.Fatalf("expected stop_reason=tool_use, got %+v", claude1)
+	}
+
+	// Round 2: Follow-up with tool_result -> resumes parked turn via RespondServerRequest
+	res2, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-tool", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "claude",
+		Payload: mustJSON(map[string]any{
+			"model": "gpt-6.2-sol",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "Weather in Tokyo?"},
+				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "call_weather_1", "name": "get_weather", "input": map[string]any{"city": "Tokyo"}}}},
+				map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "call_weather_1", "content": "24C sunny"}}},
+			},
+		}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(respondedToolOutput, "req_42") || !strings.Contains(respondedToolOutput, "24C sunny") {
+		t.Fatalf("expected RespondServerRequest with req_42 and tool output, got %s", respondedToolOutput)
+	}
+	var claude2 map[string]any
+	_ = json.Unmarshal(res2.(ExecutorResponse).Payload, &claude2)
+	if claude2["stop_reason"] != "end_turn" {
+		t.Fatalf("expected stop_reason=end_turn, got %+v", claude2)
+	}
+}
+
+func TestDynamicModelsAndEffortCeilingClamping(t *testing.T) {
+	// 1. Empty model list falls back to built-in 8 models.
+	emptyCfg := DefaultConfig()
+	emptyCfg.Models = nil
+	emptyCfg.Normalize()
+	if len(emptyCfg.Models) != 8 {
+		t.Fatalf("expected 8 fallback models when empty, got %d", len(emptyCfg.Models))
+	}
+
+	// 2. Saved/discovered custom models are preserved and efforts clamped to max_effort ceiling.
+	cfg := DefaultConfig()
+	cfg.Models = []ModelConfig{
+		{ID: "gpt-6-luna", Enabled: true, DefaultEffort: "max", MaxEffort: "high"},
+		{ID: "gpt-5.6-luna", Enabled: true, DefaultEffort: "low"},
+		{ID: "gpt-6.3-nova", DisplayName: "GPT-6.3-Nova", Enabled: true, Efforts: []string{"low", "medium", "high", "ultra"}, DefaultEffort: "ultra", MaxEffort: "high"},
+	}
+	cfg.Normalize()
+
+	if len(cfg.Models) != 3 {
+		t.Fatalf("expected 3 preserved models, got %d", len(cfg.Models))
+	}
+	luna := findModelConfig(cfg.Models, "gpt-6-luna")
+	if luna == nil || luna.DefaultEffort != "high" {
+		t.Fatalf("expected gpt-6-luna default_effort clamped to high, got %+v", luna)
+	}
+	if got := ClampEffort("ultra", luna.EffectiveEfforts(), luna.DefaultEffort); got != "high" {
+		t.Fatalf("expected ultra clamped to high under max_effort=high, got %s", got)
+	}
+	// gpt-5.6-luna natively supports up to max (no ultra) -> ultra must clamp down to max.
+	luna56 := findModelConfig(cfg.Models, "gpt-5.6-luna")
+	if got := ClampEffort("ultra", luna56.EffectiveEfforts(), luna56.DefaultEffort); got != "max" {
+		t.Fatalf("expected gpt-5.6-luna ultra clamped to max, got %s", got)
+	}
+	nova := findModelConfig(cfg.Models, "gpt-6.3-nova")
+	if nova == nil || nova.DefaultEffort != "high" {
+		t.Fatalf("expected custom model gpt-6.3-nova preserved and clamped to high, got %+v", nova)
+	}
+
+	// 3. Dynamic sync via DiscoveryService/ListModels via model.for_auth & POST /models/sync preserves user overrides.
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-sync-1",
+		},
+	})
+	fh := newFakeHost()
+	fh.httpDo = func(method, reqURL string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		if rpc.Method == RPCListModels {
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"data": map[string]any{
+					"values": []any{
+						map[string]any{
+							"id":                     "gpt-6.2-sol",
+							"displayName":            "GPT-6.2-Sol",
+							"defaultReasoningEffort": "medium",
+							"supportedReasoningEfforts": map[string]any{
+								"values": []any{
+									map[string]any{"reasoningEffort": "low"},
+									map[string]any{"reasoningEffort": "medium"},
+									map[string]any{"reasoningEffort": "high"},
+									map[string]any{"reasoningEffort": "ultra"},
+								},
+							},
+						},
+						map[string]any{
+							"id":                     "gpt-6.3-nova",
+							"displayName":            "GPT-6.3-Nova",
+							"defaultReasoningEffort": "high",
+							"supportedReasoningEfforts": map[string]any{
+								"values": []any{
+									map[string]any{"reasoningEffort": "low"},
+									map[string]any{"reasoningEffort": "medium"},
+									map[string]any{"reasoningEffort": "high"},
+									map[string]any{"reasoningEffort": "max"},
+								},
+							},
+						},
+						map[string]any{
+							"id":     "hidden-internal",
+							"hidden": true,
+						},
+					},
+				},
+			})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+	}))
+	// User customizes gpt-6.2-sol (disabled + max_effort=high) before sync.
+	curCfg := svc.getConfig()
+	for i := range curCfg.Models {
+		if curCfg.Models[i].ID == "gpt-6.2-sol" {
+			curCfg.Models[i].Enabled = false
+			curCfg.Models[i].MaxEffort = "high"
+		}
+	}
+	_ = svc.saveConfig(curCfg)
+
+	cred := Credential{Type: ProviderID, ID: "cred-sync", AccessToken: at, AccountID: "acct-sync-1"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{
+		"Provider": ProviderID, "FileName": "cred-sync.json", "RawJSON": mustJSON(cred),
+	}))
+
+	// model.for_auth triggers initial live DiscoveryService/ListModels sync.
+	regAny, err := svc.Handle("model.for_auth", mustJSON(map[string]any{
+		"AuthID":      "cred-sync",
+		"StorageJSON": mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only gpt-6.3-nova is enabled (gpt-6.2-sol preserved disabled=true, hidden-internal skipped) -> 3 entries (base + -fast + -ultrafast).
+	pubModels := regAny.(map[string]any)["Models"].([]map[string]any)
+	if len(pubModels) != 3 || pubModels[0]["ID"] != "gpt-6.3-nova" {
+		t.Fatalf("unexpected published models after live sync: %+v", pubModels)
+	}
+	afterCfg := svc.getConfig()
+	sol := findModelConfig(afterCfg.Models, "gpt-6.2-sol")
+	if sol == nil || sol.Enabled || sol.MaxEffort != "high" {
+		t.Fatalf("expected user overrides on gpt-6.2-sol preserved after sync, got %+v", sol)
+	}
+
+	// Explicit POST /models/sync also succeeds.
+	syncAny, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementAPIBase + "/models/sync",
+		Body:   []byte(`{}`),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syncResp := syncAny.(ManagementResponse); syncResp.StatusCode != 200 {
+		t.Fatalf("POST /models/sync returned %d: %s", syncResp.StatusCode, string(syncResp.Body))
+	}
+}
+
+func TestMultiAccountSchedulingAndTestNo401(t *testing.T) {
+	dir := t.TempDir()
+	svc := NewService()
+	fh := newFakeHost()
+	svc.SetHost(fh.call)
+	_, err := svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Test endpoint without credentials must return 400 (NOT 401, so CPAMC UI won't mistake it for CPA auth failure).
+	resAny, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementAPIBase + "/models/test",
+		Body:   mustJSON(map[string]any{"model": "gpt-6.2-sol"}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := resAny.(ManagementResponse)
+	if res.StatusCode != 400 {
+		t.Fatalf("expected 400 when no credentials exist, got %d: %s", res.StatusCode, string(res.Body))
+	}
+
+	// 2. Non-codex-aeon candidates must be ignored (handled: false).
+	otherPick, err := svc.Handle("scheduler.pick", mustJSON(map[string]any{
+		"Provider": "claude",
+		"Candidates": []map[string]any{
+			{"ID": "claude-1", "Provider": "claude", "Priority": 0},
+		},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherPick.(map[string]any)["handled"] != false {
+		t.Fatalf("expected handled=false for non-codex-aeon provider")
+	}
+
+	pick := func(cands []map[string]any) string {
+		t.Helper()
+		out, err := svc.Handle("scheduler.pick", mustJSON(map[string]any{
+			"Provider":   ProviderID,
+			"Candidates": cands,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := out.(map[string]any)
+		if m["handled"] != true {
+			t.Fatalf("expected handled=true, got %+v", m)
+		}
+		return asString(m["auth_id"])
+	}
+
+	cands := []map[string]any{
+		{"ID": "acct-a", "Provider": ProviderID, "Priority": 0},
+		{"ID": "acct-b", "Provider": ProviderID, "Priority": 0},
+		{"ID": "acct-c", "Provider": ProviderID, "Priority": -1},
+	}
+
+	// 3. Round-robin rotates top-priority tier (acct-a, acct-b) and excludes lower tier (acct-c).
+	seq := []string{pick(cands), pick(cands), pick(cands), pick(cands)}
+	if seq[0] != "acct-a" || seq[1] != "acct-b" || seq[2] != "acct-a" || seq[3] != "acct-b" {
+		t.Fatalf("unexpected round-robin sequence: %v", seq)
+	}
+
+	// 4. Fill-first always picks acct-a while available.
+	cfg := svc.getConfig()
+	cfg.SchedulingStrategy = StrategyFillFirst
+	_ = svc.saveConfig(cfg)
+	if p1, p2 := pick(cands), pick(cands); p1 != "acct-a" || p2 != "acct-a" {
+		t.Fatalf("expected fill-first acct-a, got %s, %s", p1, p2)
+	}
+
+	// 5. Pinned picks acct-c even across priority tiers, and falls back when acct-c is absent.
+	cfg.SchedulingStrategy = StrategyPinned
+	cfg.PinnedCredentialID = "acct-c"
+	_ = svc.saveConfig(cfg)
+	if got := pick(cands); got != "acct-c" {
+		t.Fatalf("expected pinned acct-c, got %s", got)
+	}
+	if got := pick(cands[:2]); got != "acct-a" {
+		t.Fatalf("expected pinned fallback acct-a, got %s", got)
+	}
+
+	// 6. Least-used picks acct-b when acct-a has higher usage count.
+	cfg.SchedulingStrategy = StrategyLeastUsed
+	_ = svc.saveConfig(cfg)
+	if got := pick(cands[:2]); got != "acct-b" {
+		t.Fatalf("expected least-used acct-b, got %s", got)
+	}
+}
+
+func TestOAuthPKCEAndSessionTokenRefresh(t *testing.T) {
+	dir := t.TempDir()
+	atOAuth := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(2 * time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-oauth-1",
+			"chatgpt_plan_type":  "pro",
+		},
+		"https://api.openai.com/profile": map[string]any{
+			"email": "oauth@example.com",
+		},
+	})
+	atRefreshed := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(4 * time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-st-1",
+			"chatgpt_plan_type":  "business",
+		},
+		"https://api.openai.com/profile": map[string]any{
+			"email": "st@example.com",
+		},
+	})
+
+	fh := newFakeHost()
+	var seenExchangeBody string
+	var seenSessionCookie string
+	fh.httpDo = func(method, reqURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+		switch reqURL {
+		case OAuthTokenURL:
+			seenExchangeBody = string(body)
+			return hostHTTPResponse{
+				StatusCode: 200,
+				Body: mustJSON(map[string]any{
+					"access_token":  atOAuth,
+					"refresh_token": "rt_pkce_new_123456",
+					"expires_in":    7200,
+				}),
+			}, nil
+		case ChatGPTSessionURL:
+			seenSessionCookie = headers.Get("Cookie")
+			return hostHTTPResponse{
+				StatusCode: 200,
+				Body: mustJSON(map[string]any{
+					"accessToken":  atRefreshed,
+					"sessionToken": "st_rotated_999999999999",
+				}),
+			}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. OAuth PKCE start
+	startAny, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementAPIBase + "/oauth/start",
+		Body:   []byte(`{}`),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startResp := startAny.(ManagementResponse)
+	if startResp.StatusCode != 200 {
+		t.Fatalf("oauth/start got %d: %s", startResp.StatusCode, string(startResp.Body))
+	}
+	var startData map[string]any
+	_ = json.Unmarshal(startResp.Body, &startData)
+	authURL := asString(startData["url"])
+	state := asString(startData["state"])
+	if !strings.Contains(authURL, "code_challenge_method=S256") || !strings.Contains(authURL, "offline_access") || state == "" {
+		t.Fatalf("unexpected oauth start payload: %+v", startData)
+	}
+
+	// 2. OAuth PKCE exchange via pasted localhost callback URL
+	exchAny, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementAPIBase + "/oauth/exchange",
+		Body: mustJSON(map[string]any{
+			"callback_url": "http://localhost:1455/auth/callback?code=authcode_xyz&state=" + state,
+			"label":        "my-oauth",
+		}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchResp := exchAny.(ManagementResponse)
+	if exchResp.StatusCode != 201 {
+		t.Fatalf("oauth/exchange got %d: %s", exchResp.StatusCode, string(exchResp.Body))
+	}
+	if !strings.Contains(seenExchangeBody, "grant_type=authorization_code") || !strings.Contains(seenExchangeBody, "code=authcode_xyz") || !strings.Contains(seenExchangeBody, "code_verifier=") {
+		t.Fatalf("unexpected token exchange form body: %s", seenExchangeBody)
+	}
+
+	// 3. Import ChatGPT session JSON with sessionToken, then refresh via sessionToken cookie
+	impAny, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementAPIBase + "/credentials",
+		Body: mustJSON(map[string]any{
+			"raw": string(mustJSON(map[string]any{
+				"WARNING_BANNER": "sensitive",
+				"accessToken":    atOAuth,
+				"sessionToken":   "st_initial_1234567890",
+				"account":        map[string]any{"id": "acct-st-1", "planType": "business"},
+				"user":           map[string]any{"email": "st@example.com"},
+			})),
+		}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if impResp := impAny.(ManagementResponse); impResp.StatusCode != 201 {
+		t.Fatalf("session import got %d: %s", impResp.StatusCode, string(impResp.Body))
+	}
+
+	var stCredID string
+	for _, c := range svc.listCredentialsSorted() {
+		if c.SessionToken == "st_initial_1234567890" {
+			stCredID = c.ID
+		}
+	}
+	if stCredID == "" {
+		t.Fatalf("expected imported credential to retain session_token")
+	}
+
+	refAny, err := svc.Handle("management.handle", mustJSON(ManagementRequest{
+		Method: http.MethodPost,
+		Path:   managementAPIBase + "/credentials/refresh",
+		Query:  url.Values{"id": {stCredID}},
+		Body:   mustJSON(map[string]any{"id": stCredID}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refResp := refAny.(ManagementResponse); refResp.StatusCode != 200 {
+		t.Fatalf("session refresh got %d: %s", refResp.StatusCode, string(refResp.Body))
+	}
+	if seenSessionCookie != "__Secure-next-auth.session-token=st_initial_1234567890" {
+		t.Fatalf("unexpected session cookie header: %q", seenSessionCookie)
+	}
+}
+
+func TestFastAndUltraFastModelVariants(t *testing.T) {
+	// 1. ParseModelSpec handles -fast, -ultrafast, -ultra-fast, -flex and composes with (effort) & provider prefix.
+	cases := []struct {
+		in     string
+		model  string
+		effort string
+		tier   string
+	}{
+		{"gpt-6.2-sol-fast", "gpt-6.2-sol", "", "fast"},
+		{"gpt-6.2-sol-ultrafast", "gpt-6.2-sol", "", "ultrafast"},
+		{"gpt-6.2-sol-ultra-fast", "gpt-6.2-sol", "", "ultrafast"},
+		{"gpt-6.2-sol-fast(xhigh)", "gpt-6.2-sol", "xhigh", "fast"},
+		{"codex-aeon/gpt-6-luna-ultrafast(max)", "gpt-6-luna", "max", "ultrafast"},
+		{"gpt-6.2-astra-flex(low)", "gpt-6.2-astra", "low", "flex"},
+	}
+	for _, tc := range cases {
+		m, eff, tier := ParseModelSpec(tc.in)
+		if m != tc.model || eff != tc.effort || tier != tc.tier {
+			t.Fatalf("ParseModelSpec(%q) = (%q,%q,%q), want (%q,%q,%q)", tc.in, m, eff, tier, tc.model, tc.effort, tc.tier)
+		}
+	}
+
+	// 2. model.static publishes 24 models (8 * 3) by default, and 8 when expose_speed_models=false.
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-speed-1",
+		},
+	})
+
+	fh := newFakeHost()
+	var seenPrewarmTier, seenAddTier, seenAddModel, seenAddEffort string
+	fh.httpDo = func(method, reqURL string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method  string         `json:"method"`
+			Request map[string]any `json:"request"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			seenPrewarmTier = asString(asMap(rpc.Request["serviceTier"])["string"])
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"thread":      map[string]any{"id": "thr_speed_1"},
+				"serviceTier": map[string]any{"string": seenPrewarmTier},
+			})}, nil
+		case RPCAddUserMessage:
+			seenAddModel = asString(rpc.Request["model"])
+			seenAddEffort = asString(rpc.Request["effort"])
+			seenAddTier = asString(asMap(rpc.Request["serviceTier"])["string"])
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"turn": map[string]any{"id": "turn_speed_1"},
+			})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn_speed_1", "itemId": "it_s1", "delta": "FAST_OK"}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn_speed_1", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "up_speed_1", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\n"),
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	regAny, err := svc.Handle("model.static", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := regAny.(map[string]any)["Models"].([]map[string]any)
+	if len(models) != 24 {
+		t.Fatalf("expected 24 published models (8 base + -fast + -ultrafast), got %d", len(models))
+	}
+	hasFast, hasUltraFast := false, false
+	for _, m := range models {
+		switch m["ID"] {
+		case "gpt-6.2-sol-fast":
+			hasFast = true
+		case "gpt-6.2-sol-ultrafast":
+			hasUltraFast = true
+		}
+	}
+	if !hasFast || !hasUltraFast {
+		t.Fatalf("expected gpt-6.2-sol-fast and gpt-6.2-sol-ultrafast in model list")
+	}
+
+	// 3. Execute request using gpt-6.2-sol-ultrafast(high) -> sends base model + serviceTier="ultrafast" + effort="high".
+	cred := Credential{Type: ProviderID, ID: "cred-speed", AccessToken: at, AccountID: "acct-speed-1"}
+	_, err = svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID:       "cred-speed",
+		AuthProvider: ProviderID,
+		Model:        "gpt-6.2-sol-ultrafast(high)",
+		Format:       "openai",
+		Payload:      mustJSON(map[string]any{"model": "gpt-6.2-sol-ultrafast(high)", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}),
+		StorageJSON:  mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenPrewarmTier != "ultrafast" || seenAddTier != "ultrafast" || seenAddModel != "gpt-6.2-sol" || seenAddEffort != "high" {
+		t.Fatalf("unexpected upstream speed routing: prewarmTier=%q addTier=%q model=%q effort=%q", seenPrewarmTier, seenAddTier, seenAddModel, seenAddEffort)
+	}
+
+	// 4. Disabling expose_speed_models reduces model.static back to 8 base models.
+	cfg := svc.getConfig()
+	cfg.ExposeSpeedModels = boolPtr(false)
+	if err := svc.saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	regAny2, err := svc.Handle("model.static", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(regAny2.(map[string]any)["Models"].([]map[string]any)); got != 8 {
+		t.Fatalf("expected 8 models when expose_speed_models=false, got %d", got)
+	}
+}
+
+func TestMultiTurnConvReuseAndWarmPool(t *testing.T) {
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-reuse-1",
+			"chatgpt_plan_type":  "pro",
+		},
+	})
+
+	fh := newFakeHost()
+	var mu sync.Mutex
+	prewarmCount := 0
+	resumeThreads := []string{}
+	addHistory := []map[string]any{}
+
+	fh.httpDo = func(method, reqURL string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method  string         `json:"method"`
+			Request map[string]any `json:"request"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			mu.Lock()
+			prewarmCount++
+			tid := "thr_pre_" + string(rune('0'+prewarmCount))
+			mu.Unlock()
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"thread": map[string]any{"id": tid},
+			})}, nil
+		case RPCResume:
+			mu.Lock()
+			resumeThreads = append(resumeThreads, asString(rpc.Request["threadId"]))
+			mu.Unlock()
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{})}, nil
+		case RPCAddUserMessage:
+			mu.Lock()
+			addHistory = append(addHistory, rpc.Request)
+			n := len(addHistory)
+			mu.Unlock()
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"turn": map[string]any{"id": "turn_conv_" + string(rune('0'+n))},
+			})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+
+	streamSeq := 0
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		mu.Lock()
+		streamSeq++
+		n := streamSeq
+		mu.Unlock()
+		reply := "Answer-1"
+		if n == 2 {
+			reply = "Answer-2"
+		} else if n == 3 {
+			reply = "Answer-3"
+		}
+		turnID := "turn_conv_" + string(rune('0'+n))
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemReasoningSummaryTextDelta": map[string]any{"params": map[string]any{"turnId": turnID, "delta": "PartA"}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemReasoningSummaryPartAdded": map[string]any{"params": map[string]any{"turnId": turnID, "summaryIndex": 1}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemReasoningSummaryTextDelta": map[string]any{"params": map[string]any{"turnId": turnID, "delta": "PartB"}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": turnID, "itemId": "it_c", "delta": reply}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": turnID, "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "up_conv_" + string(rune('0'+n)), [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	if _, err := svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\nwarm_pool: true\n"),
+	})); err != nil {
+		t.Fatal(err)
+	}
+	cred := Credential{Type: ProviderID, ID: "cred-reuse", AccessToken: at, AccountID: "acct-reuse-1"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{
+		"Provider": ProviderID, "FileName": "cred-reuse.json", "RawJSON": mustJSON(cred),
+	}))
+
+	// 1. Turn 1: fresh prewarm (thr_pre_1) + async standby replenish (thr_pre_2) + multi-part reasoning summary check
+	res1, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-reuse", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai",
+		Payload:     mustJSON(map[string]any{"model": "gpt-6.2-sol", "messages": []any{map[string]any{"role": "user", "content": "Hello turn 1"}}}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out1 map[string]any
+	_ = json.Unmarshal(res1.(ExecutorResponse).Payload, &out1)
+	msg1 := asMap(asMap(out1["choices"].([]any)[0])["message"])
+	if msg1["reasoning_content"] != "PartA\n\nPartB" {
+		t.Fatalf("expected multi-part reasoning separator, got %q", msg1["reasoning_content"])
+	}
+
+	// Wait briefly for async standby replenish to populate the standby pool.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := prewarmCount
+		mu.Unlock()
+		if c >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	if prewarmCount < 2 {
+		mu.Unlock()
+		t.Fatalf("expected background standby replenish prewarm, count=%d", prewarmCount)
+	}
+	mu.Unlock()
+
+	// 2. Turn 2 (stateless multi-turn continuation): must reuse thr_pre_1 via Resume and send ONLY "Follow-up 2"
+	_, err = svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-reuse", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai",
+		Payload: mustJSON(map[string]any{
+			"model": "gpt-6.2-sol",
+			"messages": []any{
+				map[string]any{"role": "user", "content": "Hello turn 1"},
+				map[string]any{"role": "assistant", "content": "Answer-1"},
+				map[string]any{"role": "user", "content": "Follow-up 2"},
+			},
+		}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(resumeThreads) != 1 || resumeThreads[0] != "thr_pre_1" {
+		mu.Unlock()
+		t.Fatalf("expected Resume on thr_pre_1, got %v", resumeThreads)
+	}
+	secondAdd := addHistory[1]
+	mu.Unlock()
+	if asString(secondAdd["threadId"]) != "thr_pre_1" {
+		t.Fatalf("expected turn 2 on reused thread thr_pre_1, got %v", secondAdd["threadId"])
+	}
+	vals := asMap(secondAdd["input"])["values"].([]any)
+	gotText := asString(asMap(asMap(vals[0])["text"])["text"])
+	if gotText != "Follow-up 2" {
+		t.Fatalf("expected turn 2 to send only latest turn text 'Follow-up 2', got %q", gotText)
+	}
+
+	// 3. Unrelated Turn 3: must pop prewarmed standby thread thr_pre_2
+	_, err = svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-reuse", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai",
+		Payload:     mustJSON(map[string]any{"model": "gpt-6.2-sol", "messages": []any{map[string]any{"role": "user", "content": "Brand new topic"}}}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	thirdThread := asString(addHistory[2]["threadId"])
+	mu.Unlock()
+	if thirdThread != "thr_pre_2" {
+		t.Fatalf("expected turn 3 to pop standby thread thr_pre_2, got %q", thirdThread)
+	}
+
+	// Clean shutdown waits for any background replenish goroutine.
+	_, _ = svc.Handle("plugin.shutdown", nil)
+}

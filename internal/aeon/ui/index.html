@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="cpa-api-base" content="__AEON_API_BASE__">
+<title>Codex Aeon · CPA Plugin</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --card-alt: #162033; --border: #334155;
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --accent-hover: #0ea5e9;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --radius: 10px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f8fafc; --card: #ffffff; --card-alt: #f1f5f9; --border: #e2e8f0;
+      --text: #0f172a; --muted: #64748b; --accent: #2563eb; --accent-hover: #1d4ed8;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+  .wrap { max-width: 1020px; margin: 0 auto; padding: 20px 18px 48px; }
+  body.embedded .wrap { padding-top: 64px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+  h1 { font-size: 20px; margin: 0; display: flex; align-items: center; gap: 10px; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(56,189,248,.16); color: var(--accent); font-weight: 600; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+  .stat .k { font-size: 12px; color: var(--muted); }
+  .stat .v { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; margin-bottom: 16px; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .card h2 { font-size: 15px; margin: 0; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button { cursor: pointer; border: 1px solid var(--border); background: var(--card-alt); color: var(--text); padding: 7px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; transition: .15s; white-space: nowrap; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { background: var(--accent-hover); }
+  button.danger { color: var(--err); border-color: rgba(239,68,68,.4); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  input, select, textarea { background: var(--card-alt); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit; }
+  textarea { width: 100%; min-height: 82px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; resize: vertical; }
+  .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 170px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .pill { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .pill.ok { background: rgba(34,197,94,.16); color: var(--ok); }
+  .pill.warn { background: rgba(245,158,11,.16); color: var(--warn); }
+  .pill.err { background: rgba(239,68,68,.16); color: var(--err); }
+  .pill.info { background: rgba(56,189,248,.16); color: var(--accent); }
+  .toast { position: fixed; right: 18px; bottom: 18px; background: var(--card); border: 1px solid var(--border); padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.35); display: none; max-width: 420px; z-index: 99; }
+  .toast.show { display: block; }
+  .auth-box { background: rgba(245,158,11,.1); border: 1px solid rgba(245,158,11,.45); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 16px; display: none; }
+  .auth-box.show { display: block; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .acct-cell { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .table-wrap { width: 100%; overflow-x: auto; }
+  .test-out { margin-top: 10px; background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px; white-space: pre-wrap; display: none; }
+  .test-out.show { display: block; }
+  label.switch { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Codex Aeon <span class="badge" id="ver">v0.1.0</span></h1>
+      <div class="muted">Codex Cloud aeon_child 极简 CPA 插件 · 支持 AT/RT 自动导入、多协议与思考努力程度</div>
+    </div>
+    <div class="row">
+      <button onclick="reloadAll()">刷新</button>
+    </div>
+  </header>
+
+  <div class="auth-box" id="authBox">
+    <div style="font-weight:600;margin-bottom:6px">需要 CPA 管理密钥</div>
+    <div class="muted" style="margin-bottom:10px">未能自动复用 CPAMC 登录状态，请输入 CPA 管理密钥（Bearer / X-Management-Key）。</div>
+    <div class="row">
+      <input id="mgmtKeyInput" type="password" placeholder="输入 CPA 管理密钥" style="flex:1;min-width:240px">
+      <label class="switch"><input id="mgmtKeyRemember" type="checkbox"> 记住</label>
+      <button class="primary" onclick="saveManualKey()">登录</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="stat"><div class="k">已导入凭据</div><div class="v" id="statCreds">-</div></div>
+    <div class="stat"><div class="k">多账号调度策略</div><div class="v" id="statStrategy">-</div></div>
+    <div class="stat"><div class="k">启用模型</div><div class="v" id="statModels">-</div></div>
+    <div class="stat"><div class="k">默认思考努力程度</div><div class="v" id="statEffort">-</div></div>
+  </div>
+
+  <!-- Credentials -->
+  <div class="card">
+    <div class="card-head">
+      <h2>1. 凭据管理（AT / RT / ST）</h2>
+      <div class="row">
+        <button class="primary" onclick="startOAuthLogin()">OAuth 登录拿 AT+RT</button>
+        <button onclick="importCPACodex()">一键导入 CPA Codex 凭据</button>
+      </div>
+    </div>
+
+    <div id="oauthBox" style="display:none;margin-bottom:14px;padding:12px 14px;border:1px solid var(--accent);border-radius:8px;background:var(--card-alt)">
+      <div style="font-weight:600;margin-bottom:6px">OpenAI OAuth PKCE 登录（直接获取 AT + RT，服务端可用）</div>
+      <div class="muted" style="margin-bottom:8px">
+        步骤 1：在浏览器打开下方授权链接登录 OpenAI；步骤 2：授权后浏览器会跳转到 <span class="mono">http://localhost:1455/auth/callback?code=...</span>（页面打不开没关系，直接复制地址栏完整 URL）；步骤 3：粘贴到下方换取 AT + RT。
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="oauthUrlInput" readonly class="mono" style="flex:1;min-width:240px">
+        <button onclick="openOAuthUrl()">打开链接</button>
+        <button onclick="copyOAuthUrl()">复制链接</button>
+      </div>
+      <div class="row">
+        <input id="oauthCallbackInput" placeholder="粘贴 http://localhost:1455/auth/callback?code=...&state=..." style="flex:1;min-width:260px">
+        <input id="oauthLabelInput" placeholder="备注名（可选）" style="max-width:170px">
+        <button class="primary" id="btnOAuthExchange" onclick="exchangeOAuthCode()">换取 AT + RT 并导入</button>
+        <button onclick="closeOAuthBox()">取消</button>
+      </div>
+    </div>
+
+    <div class="row" style="margin-bottom:10px">
+      <div class="field"><label>Access Token (AT，可留空仅填 RT)</label><input id="inAT" type="password" placeholder="eyJ..."></div>
+      <div class="field"><label>Refresh Token (RT，支持仅填 RT 自动换 AT)</label><input id="inRT" type="password" placeholder="rt_..."></div>
+      <div class="field" style="max-width:200px"><label>备注名（可选）</label><input id="inLabel" placeholder="例如 work-pro"></div>
+    </div>
+    <div style="margin-bottom:10px">
+      <label class="muted" style="display:block;margin-bottom:4px">或直接粘贴 auth.json / ChatGPT session JSON（支持 accessToken） / 批量行（支持每行 AT|RT、单行 RT 或 JSON 数组）</label>
+      <textarea id="inRaw" placeholder='{"tokens":{"access_token":"eyJ...","refresh_token":"rt_..."}} 或 {"accessToken":"eyJ..."}'></textarea>
+    </div>
+    <div class="row" style="margin-bottom:14px">
+      <button class="primary" id="btnImport" onclick="submitImport()">导入凭据</button>
+      <span class="muted">导入后自动写入 CPA auth-dir 并参与 OAuth 自动续期</span>
+    </div>
+
+    <div class="row" style="margin-bottom:14px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card-alt)">
+      <div class="field" style="max-width:220px">
+        <label>多账号调度策略</label>
+        <select id="cfgStrategy" onchange="onStrategyChange()">
+          <option value="round-robin">轮询 (round-robin)</option>
+          <option value="fill-first">优先用尽 (fill-first)</option>
+          <option value="least-used">最少使用优先 (least-used)</option>
+          <option value="random">随机 (random)</option>
+          <option value="pinned">指定账号 (pinned)</option>
+        </select>
+      </div>
+      <div class="field" id="pinnedWrap" style="max-width:260px;display:none">
+        <label>指定账号（不可用时自动回退）</label>
+        <select id="cfgPinned"></select>
+      </div>
+      <div style="padding-top:18px">
+        <button class="primary" onclick="saveScheduling()">保存调度策略</button>
+      </div>
+      <div class="muted" style="padding-top:18px">优先级数字越大越优先；同优先级按上方策略调度，429/异常由 CPA 自动冷却切号</div>
+    </div>
+
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>账号 / 备注</th><th>来源</th><th>Token</th><th>AT 过期</th><th style="width:88px">优先级</th><th>调度次数</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody id="credRows"><tr><td colspan="8" class="muted">加载中...</td></tr></tbody>
+    </table>
+    </div>
+  </div>
+
+  <!-- Settings & Models -->
+  <div class="card">
+    <div class="card-head">
+      <h2>2. 模型列表与思考努力程度 <span class="badge" id="modelSyncBadge" style="font-weight:500">内置回退</span></h2>
+      <div class="row">
+        <button id="btnSyncModels" onclick="syncUpstreamModels()">从上游同步模型</button>
+        <button class="primary" onclick="saveModelsAndConfig()">保存配置</button>
+      </div>
+    </div>
+
+    <div class="row" style="margin-bottom:14px">
+      <div class="field" style="max-width:200px">
+        <label>全局默认思考努力程度</label>
+        <select id="cfgEffort">
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max</option>
+          <option value="ultra">ultra</option>
+        </select>
+      </div>
+      <div class="field" style="max-width:200px">
+        <label>默认速度档位 (service_tier)</label>
+        <select id="cfgTier">
+          <option value="">default（标准）</option>
+          <option value="fast">fast</option>
+          <option value="flex">flex</option>
+          <option value="ultrafast">ultrafast</option>
+        </select>
+      </div>
+      <div class="row" style="padding-top:16px;gap:14px">
+        <label class="switch"><input id="cfgSummary" type="checkbox"> 返回思考摘要</label>
+        <label class="switch"><input id="cfgSpeedModels" type="checkbox"> 模型列表暴露 -fast / -ultrafast 快捷模型</label>
+      </div>
+    </div>
+
+    <div class="muted" style="margin-bottom:10px">
+      开启快捷模型后，<span class="mono">/v1/models</span> 会自动为每个已启用模型追加 <span class="mono">-fast</span> 与 <span class="mono">-ultrafast</span>（如 <span class="mono">gpt-6.2-sol-fast</span>、<span class="mono">gpt-6.2-sol-ultrafast</span>），也可与思考后缀组合使用（如 <span class="mono">gpt-6.2-sol-fast(high)</span>），或通过 <span class="mono">reasoning_effort</span> / <span class="mono">reasoning.effort</span> / <span class="mono">output_config.effort</span> 指定思考等级。
+    </div>
+
+    <table>
+      <thead><tr><th style="width:46px">启用</th><th>模型 ID</th><th>显示名</th><th>支持思考等级</th><th style="width:130px">默认思考等级</th><th style="width:130px">最高思考上限</th></tr></thead>
+      <tbody id="modelRows"><tr><td colspan="6" class="muted">加载中...</td></tr></tbody>
+    </table>
+  </div>
+
+  <!-- Quick Test -->
+  <div class="card">
+    <div class="card-head"><h2>3. 连通性快速测试</h2></div>
+    <div class="row">
+      <select id="testCred" style="min-width:190px;max-width:260px"></select>
+      <select id="testModel" style="min-width:170px" onchange="syncTestEfforts()"></select>
+      <select id="testEffort"></select>
+      <input id="testPrompt" value="Reply with OK and nothing else." style="flex:1;min-width:180px">
+      <button class="primary" id="btnTest" onclick="runTest()">发送测试</button>
+    </div>
+    <div class="test-out mono" id="testOut"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  'use strict';
+  if (window.self !== window.top) document.body.classList.add('embedded');
+  const apiMeta = document.querySelector('meta[name="cpa-api-base"]');
+  const consoleMatch = location.pathname.match(/^(.*)\/v(?:0|8)\/resource\/plugins\/[^/]+\/console\/?$/);
+  const configured = new URL(apiMeta.content, location.origin);
+  if (consoleMatch && configured.origin === location.origin) {
+    apiMeta.content = consoleMatch[1] + configured.pathname;
+  }
+  const API_BASE = apiMeta.content.replace(/\/+$/, '');
+
+  function endpointRoot() {
+    const u = new URL(API_BASE, location.origin);
+    return { origin: u.origin, root: u.pathname.replace(/\/v(?:0|8)\/management\/codex-aeon\/?$/, '') };
+  }
+  function sessionKey() {
+    const e = endpointRoot();
+    return `codex-aeon:management-auth:${e.origin}${e.root}`;
+  }
+  function readManual(persistent) {
+    try { return JSON.parse((persistent ? localStorage : sessionStorage).getItem(sessionKey())); } catch { return null; }
+  }
+  function decodeCPAMCValue(value) {
+    if (!value) return null;
+    try {
+      const v2 = value.startsWith('enc::v2::');
+      if (v2 || value.startsWith('enc::v1::')) {
+        const bytes = Uint8Array.from(atob(value.slice(9)), c => c.charCodeAt(0));
+        const masks = v2
+          ? [`cli-proxy-api-webui::secure-storage|${location.host}`, `cli-proxy-api-webui::secure-storage|v2|${location.host}`, `cli-proxy-api-webui::secure-storage`]
+          : [`cli-proxy-api-webui::secure-storage|${location.host}|${navigator.userAgent}`, `cli-proxy-api-webui::secure-storage`];
+        for (const m of masks) {
+          try {
+            const mask = new TextEncoder().encode(m);
+            return JSON.parse(new TextDecoder().decode(bytes.map((b, i) => b ^ mask[i % mask.length])));
+          } catch {}
+        }
+        return null;
+      }
+      return JSON.parse(value);
+    } catch { return null; }
+  }
+  function readCPAMCAuth() {
+    try {
+      for (const store of [localStorage, sessionStorage]) {
+        const raw = store.getItem('cli-proxy-auth');
+        if (raw) {
+          const parsed = decodeCPAMCValue(raw);
+          const state = parsed?.state || parsed;
+          if (state && typeof state.managementKey === 'string' && state.managementKey.trim()) {
+            return { key: state.managementKey.trim() };
+          }
+        }
+        const legacy = store.getItem('managementKey');
+        if (legacy) {
+          const decoded = decodeCPAMCValue(legacy);
+          const k = typeof decoded === 'string' ? decoded : legacy;
+          if (k && k.trim() && !k.startsWith('enc::')) return { key: k.trim() };
+        }
+      }
+      return null;
+    } catch { return null; }
+  }
+  function authHeaders() {
+    for (const login of [readManual(false), readManual(true), readCPAMCAuth()]) {
+      if (login && login.key) return { Authorization: `Bearer ${login.key}` };
+    }
+    return {};
+  }
+
+  let currentModels = [];
+  let currentCreds = [];
+  let currentConfig = {};
+  let toastTimer = null;
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ 'Content-Type': 'application/json' }, authHeaders(), opts.headers || {});
+    const res = await fetch(API_BASE + path, Object.assign({}, opts, { headers }));
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 || res.status === 403) {
+      document.getElementById('authBox').classList.add('show');
+      throw new Error(data.error || '未认证：请输入 CPA 管理密钥');
+    }
+    document.getElementById('authBox').classList.remove('show');
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+  function fmtExp(ms) {
+    if (!ms) return '<span class="muted">未知</span>';
+    const diff = ms - Date.now();
+    const dt = new Date(ms).toLocaleString();
+    if (diff <= 0) return `<span class="pill err">已过期</span> <span class="muted">${esc(dt)}</span>`;
+    const mins = Math.floor(diff / 60000);
+    const label = mins >= 1440 ? `${Math.floor(mins/1440)}天` : mins >= 60 ? `${Math.floor(mins/60)}小时` : `${mins}分钟`;
+    return `<span class="pill ok">${label}</span> <span class="muted">${esc(dt)}</span>`;
+  }
+
+  function renderCreds(items) {
+    currentCreds = items || [];
+    const tb = document.getElementById('credRows');
+    const pinSel = document.getElementById('cfgPinned');
+    const testSel = document.getElementById('testCred');
+    const prevTest = testSel.value;
+
+    pinSel.innerHTML = '<option value="">（未指定，按优先级自动回退）</option>' +
+      currentCreds.map(c => `<option value="${esc(c.id)}">${esc(c.label || c.email || c.id)}${c.enabled ? '' : ' [已禁用]'}</option>`).join('');
+    if (currentConfig.pinned_credential_id) pinSel.value = currentConfig.pinned_credential_id;
+
+    testSel.innerHTML = '<option value="">按当前策略自动选择</option>' +
+      currentCreds.map(c => `<option value="${esc(c.id)}">${esc(c.label || c.email || c.id)}${c.enabled ? '' : ' [已禁用]'}</option>`).join('');
+    if (prevTest && [...testSel.options].some(o => o.value === prevTest)) testSel.value = prevTest;
+
+    if (!currentCreds.length) {
+      tb.innerHTML = '<tr><td colspan="8" class="muted">暂无凭据，可点击上方「OAuth 登录拿 AT+RT」或手动粘贴 AT / RT / JSON</td></tr>';
+      return;
+    }
+    tb.innerHTML = currentCreds.map(c => `
+      <tr>
+        <td>
+          <div class="acct-cell" style="font-weight:600" title="${esc(c.label || c.id)}">${esc(c.label || c.id)}</div>
+          <div class="acct-cell muted mono" title="${esc(c.email || c.account_id || c.id)}">${esc(c.email || c.account_id || c.id)} ${c.plan ? '· ' + esc(c.plan) : ''}</div>
+        </td>
+        <td><span class="pill info">${esc(c.source)}</span></td>
+        <td>
+          ${c.has_at ? '<span class="pill ok">AT</span>' : '<span class="pill err">无AT</span>'}
+          ${c.has_rt ? '<span class="pill ok">RT</span>' : (c.has_st ? '<span class="pill info">ST</span>' : '<span class="pill warn">无RT</span>')}
+        </td>
+        <td>${fmtExp(c.expires_at)}</td>
+        <td>
+          <input type="number" value="${Number(c.priority || 0)}" style="width:74px;padding:5px 7px" onchange="setCredPriority('${esc(c.id)}', this.value)" title="数值越大优先级越高">
+        </td>
+        <td class="mono muted">${Number(c.usage_count || 0)}</td>
+        <td>${c.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill warn">禁用</span>'}</td>
+        <td style="text-align:right">
+          <div class="row" style="justify-content:flex-end">
+            ${(c.has_rt || c.has_st) ? `<button onclick="refreshCred('${esc(c.id)}')">刷新</button>` : ''}
+            <button onclick="toggleCred('${esc(c.id)}', ${!c.enabled})">${c.enabled ? '禁用' : '启用'}</button>
+            <button class="danger" onclick="deleteCred('${esc(c.id)}')">删除</button>
+          </div>
+        </td>
+      </tr>
+    `).join('');
+  }
+
+  window.onStrategyChange = () => {
+    const v = document.getElementById('cfgStrategy').value;
+    document.getElementById('pinnedWrap').style.display = v === 'pinned' ? 'flex' : 'none';
+  };
+
+  const ALL_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  function allowedEfforts(m) {
+    const base = (m && m.efforts && m.efforts.length) ? m.efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
+    if (!m || !m.max_effort) return base;
+    const cap = ALL_EFFORTS.indexOf(m.max_effort);
+    if (cap < 0) return base;
+    const list = base.filter(e => { const r = ALL_EFFORTS.indexOf(e); return r >= 0 && r <= cap; });
+    return list.length ? list : [base[0]];
+  }
+
+  function baseModelId(id) {
+    return String(id || '').replace(/-(?:ultra-?fast|fast|flex)$/i, '');
+  }
+
+  function renderModels(models) {
+    currentModels = models || [];
+    const tb = document.getElementById('modelRows');
+    const sel = document.getElementById('testModel');
+    const prevSel = sel.value;
+    const speedOn = document.getElementById('cfgSpeedModels').checked;
+    tb.innerHTML = currentModels.map((m, i) => {
+      const base = m.efforts || ['low','medium','high','xhigh','max'];
+      const effs = allowedEfforts(m);
+      return `
+      <tr>
+        <td><input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="onModelToggle(${i}, this.checked)"></td>
+        <td class="mono">${esc(m.id)}</td>
+        <td>${esc(m.display_name || m.id)}</td>
+        <td class="mono muted">${esc(effs.join(', '))}</td>
+        <td>
+          <select onchange="onModelEffort(${i}, this.value)">
+            ${effs.map(e => `<option value="${esc(e)}" ${e === m.default_effort ? 'selected' : ''}>${esc(e)}</option>`).join('')}
+          </select>
+        </td>
+        <td>
+          <select onchange="onModelMaxEffort(${i}, this.value)">
+            ${base.map(e => `<option value="${esc(e)}" ${e === (m.max_effort || base[base.length - 1]) ? 'selected' : ''}>${esc(e)}</option>`).join('')}
+          </select>
+        </td>
+      </tr>
+    `;
+    }).join('');
+    const testOpts = [];
+    for (const m of currentModels) {
+      if (!m.enabled) continue;
+      testOpts.push(m.id);
+      if (speedOn) {
+        testOpts.push(m.id + '-fast');
+        testOpts.push(m.id + '-ultrafast');
+      }
+    }
+    sel.innerHTML = testOpts.map(id => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+    if (prevSel && [...sel.options].some(o => o.value === prevSel)) sel.value = prevSel;
+    syncTestEfforts();
+  }
+
+  window.syncTestEfforts = () => {
+    const modelId = baseModelId(document.getElementById('testModel').value);
+    const m = currentModels.find(x => x.id === modelId);
+    const effs = allowedEfforts(m);
+    const sel = document.getElementById('testEffort');
+    const prev = sel.value;
+    sel.innerHTML = effs.map(e => `<option value="${esc(e)}">effort: ${esc(e)}</option>`).join('');
+    if (prev && effs.includes(prev)) sel.value = prev;
+    else if (m && effs.includes(m.default_effort)) sel.value = m.default_effort;
+  };
+
+  window.onModelToggle = (idx, checked) => { if (currentModels[idx]) currentModels[idx].enabled = checked; };
+  window.onModelEffort = (idx, val) => { if (currentModels[idx]) currentModels[idx].default_effort = val; };
+  window.onModelMaxEffort = (idx, val) => {
+    if (!currentModels[idx]) return;
+    currentModels[idx].max_effort = val;
+    const effs = allowedEfforts(currentModels[idx]);
+    if (!effs.includes(currentModels[idx].default_effort)) {
+      currentModels[idx].default_effort = effs[effs.length - 1];
+    }
+    renderModels(currentModels);
+  };
+
+  window.saveManualKey = () => {
+    const key = document.getElementById('mgmtKeyInput').value.trim();
+    if (!key) return;
+    const remember = document.getElementById('mgmtKeyRemember').checked;
+    const val = JSON.stringify({ key });
+    try { sessionStorage.setItem(sessionKey(), val); } catch {}
+    try { if (remember) localStorage.setItem(sessionKey(), val); else localStorage.removeItem(sessionKey()); } catch {}
+    reloadAll();
+  };
+
+  window.reloadAll = async () => {
+    try {
+      const [st, cfg, creds, mods] = await Promise.all([
+        api('/status'), api('/config'), api('/credentials'), api('/models')
+      ]);
+      currentConfig = cfg || {};
+      const strategyLabels = { 'round-robin': '轮询', 'fill-first': '优先用尽', 'least-used': '最少使用', 'random': '随机', 'pinned': '指定账号' };
+      document.getElementById('ver').textContent = 'v' + (st.version || '0.1.0');
+      document.getElementById('statCreds').textContent = st.credential_count;
+      document.getElementById('statStrategy').textContent = strategyLabels[cfg.scheduling_strategy] || cfg.scheduling_strategy || '轮询';
+      document.getElementById('statModels').textContent = st.published_count && st.published_count !== st.model_count
+        ? `${st.model_count} / ${st.total_model_count}（暴露 ${st.published_count}）`
+        : `${st.model_count} / ${st.total_model_count}`;
+      document.getElementById('statEffort').textContent = cfg.default_effort || 'medium';
+
+      document.getElementById('cfgStrategy').value = cfg.scheduling_strategy || 'round-robin';
+      onStrategyChange();
+      document.getElementById('cfgEffort').value = cfg.default_effort || 'medium';
+      document.getElementById('cfgTier').value = cfg.default_service_tier || '';
+      document.getElementById('cfgSummary').checked = !!cfg.reasoning_summary;
+      document.getElementById('cfgSpeedModels').checked = cfg.expose_speed_models !== false;
+
+      const syncBadge = document.getElementById('modelSyncBadge');
+      if (syncBadge) {
+        syncBadge.textContent = mods.synced_at ? ('已同步 ' + new Date(mods.synced_at).toLocaleTimeString()) : '内置回退';
+      }
+      renderCreds(creds.items || []);
+      renderModels(mods.models || []);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+
+  let activeOAuthState = '';
+  window.startOAuthLogin = async () => {
+    try {
+      const res = await api('/oauth/start', { method: 'POST', body: '{}' });
+      activeOAuthState = res.state || '';
+      document.getElementById('oauthUrlInput').value = res.url || '';
+      document.getElementById('oauthCallbackInput').value = '';
+      document.getElementById('oauthLabelInput').value = '';
+      document.getElementById('oauthBox').style.display = 'block';
+      toast('已生成 OpenAI OAuth PKCE 登录链接');
+    } catch (e) { toast('生成 OAuth 链接失败: ' + e.message); }
+  };
+  window.openOAuthUrl = () => {
+    const u = document.getElementById('oauthUrlInput').value.trim();
+    if (u) window.open(u, '_blank', 'noopener');
+  };
+  window.copyOAuthUrl = async () => {
+    const u = document.getElementById('oauthUrlInput').value.trim();
+    if (!u) return;
+    try { await navigator.clipboard.writeText(u); toast('已复制登录链接'); }
+    catch { document.getElementById('oauthUrlInput').select(); toast('请手动复制输入框中的链接'); }
+  };
+  window.closeOAuthBox = () => {
+    document.getElementById('oauthBox').style.display = 'none';
+    activeOAuthState = '';
+  };
+  window.exchangeOAuthCode = async () => {
+    const btn = document.getElementById('btnOAuthExchange');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/oauth/exchange', {
+        method: 'POST',
+        body: JSON.stringify({
+          callback_url: document.getElementById('oauthCallbackInput').value.trim(),
+          state: activeOAuthState,
+          label: document.getElementById('oauthLabelInput').value.trim(),
+        }),
+      });
+      closeOAuthBox();
+      toast(`OAuth 导入成功：${res.email || res.label || res.id}（${res.has_rt ? 'AT+RT' : 'AT'}）`);
+      reloadAll();
+    } catch (e) { toast('换取 AT+RT 失败: ' + e.message); }
+    finally { if (btn) btn.disabled = false; }
+  };
+
+  window.submitImport = async () => {
+    const btn = document.getElementById('btnImport');
+    if (btn) btn.disabled = true;
+    try {
+      const payload = {
+        access_token: document.getElementById('inAT').value.trim(),
+        refresh_token: document.getElementById('inRT').value.trim(),
+        label: document.getElementById('inLabel').value.trim(),
+        raw: document.getElementById('inRaw').value.trim(),
+      };
+      const res = await api('/credentials', { method: 'POST', body: JSON.stringify(payload) });
+      document.getElementById('inAT').value = '';
+      document.getElementById('inRT').value = '';
+      document.getElementById('inLabel').value = '';
+      document.getElementById('inRaw').value = '';
+      toast(`已导入 ${res.imported} 个凭据`);
+      reloadAll();
+    } catch (e) { toast('导入失败: ' + e.message); }
+    finally { if (btn) btn.disabled = false; }
+  };
+
+  window.importCPACodex = async () => {
+    try {
+      const res = await api('/credentials/import-cpa-codex', { method: 'POST', body: '{}' });
+      toast(`CPA Codex 导入完成：新增/更新 ${res.imported}，跳过 ${res.skipped}`);
+      reloadAll();
+    } catch (e) { toast('导入 CPA Codex 失败: ' + e.message); }
+  };
+
+  window.refreshCred = async (id) => {
+    try {
+      await api('/credentials/refresh?id=' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ id }) });
+      toast('Token 已刷新');
+      reloadAll();
+    } catch (e) { toast('刷新失败: ' + e.message); }
+  };
+
+  window.setCredPriority = async (id, val) => {
+    const priority = parseInt(val, 10) || 0;
+    try {
+      await api('/credentials?id=' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify({ id, priority }) });
+      toast(`优先级已更新为 ${priority}`);
+      reloadAll();
+    } catch (e) { toast('更新优先级失败: ' + e.message); }
+  };
+
+  window.saveScheduling = async () => {
+    try {
+      await api('/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          scheduling_strategy: document.getElementById('cfgStrategy').value,
+          pinned_credential_id: document.getElementById('cfgPinned').value,
+        }),
+      });
+      toast('多账号调度策略已保存');
+      reloadAll();
+    } catch (e) { toast('保存策略失败: ' + e.message); }
+  };
+
+  window.toggleCred = async (id, enabled) => {
+    try {
+      await api('/credentials?id=' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify({ id, enabled }) });
+      toast(enabled ? '已启用' : '已禁用');
+      reloadAll();
+    } catch (e) { toast('操作失败: ' + e.message); }
+  };
+
+  window.deleteCred = async (id) => {
+    if (!confirm('确认删除该凭据？')) return;
+    try {
+      await api('/credentials?id=' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('已删除');
+      reloadAll();
+    } catch (e) { toast('删除失败: ' + e.message); }
+  };
+
+  window.syncUpstreamModels = async () => {
+    const btn = document.getElementById('btnSyncModels');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api('/models/sync', { method: 'POST', body: '{}' });
+      toast(`已从上游同步 ${res.count} 个模型并刷新 CPA 注册`);
+      reloadAll();
+    } catch (e) { toast('同步上游模型失败: ' + e.message); }
+    finally { if (btn) btn.disabled = false; }
+  };
+
+  window.saveModelsAndConfig = async () => {
+    try {
+      await api('/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          default_effort: document.getElementById('cfgEffort').value,
+          default_service_tier: document.getElementById('cfgTier').value,
+          reasoning_summary: document.getElementById('cfgSummary').checked,
+          expose_speed_models: document.getElementById('cfgSpeedModels').checked,
+        }),
+      });
+      await api('/models', { method: 'PUT', body: JSON.stringify({ models: currentModels }) });
+      toast('配置与模型已保存并刷新 CPA 注册');
+      reloadAll();
+    } catch (e) { toast('保存失败: ' + e.message); }
+  };
+
+  window.runTest = async () => {
+    const btn = document.getElementById('btnTest');
+    const out = document.getElementById('testOut');
+    btn.disabled = true;
+    out.classList.add('show');
+    out.textContent = '请求中...';
+    try {
+      const res = await api('/models/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          credential_id: document.getElementById('testCred').value,
+          model: document.getElementById('testModel').value,
+          effort: document.getElementById('testEffort').value,
+          prompt: document.getElementById('testPrompt').value,
+        }),
+      });
+      out.textContent = [
+        `账号: ${res.credential_label || res.credential_id || '-'}  |  模型: ${res.requested_model || res.model}  |  速度: ${res.service_tier || 'default'}  |  思考等级: ${res.effort}  |  耗时: ${res.latency_ms} ms`,
+        res.reasoning ? `\n[思考摘要]\n${res.reasoning}` : '',
+        `\n[回复]\n${res.reply || '(空)'}`,
+      ].join('');
+      reloadAll();
+    } catch (e) {
+      out.textContent = '测试失败: ' + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  reloadAll();
+})();
+</script>
+</body>
+</html>
