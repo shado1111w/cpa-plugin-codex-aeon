@@ -776,8 +776,28 @@ func (s *Service) touchCredentialsModelRevision() error {
 	return nil
 }
 
-func (s *Service) selectCredential(req ExecutorRequest) (Credential, string, error) {
+func (s *Service) selectCredential(req ExecutorRequest, parsed ParsedRequest) (Credential, string, error) {
 	var c Credential
+	// Sticky account pinning: if this request resumes a parked tool turn, previous_response_id chain,
+	// or multi-turn conversation thread, route back to the owning credential so cloud state is preserved.
+	if ownerID := s.sessions.findOwnerCredID(parsed.ToolResults, parsed.PreviousResponseID, parsed.ConversationPrefixHash); ownerID != "" {
+		s.mu.RLock()
+		if cur, ok := s.creds[ownerID]; ok && !cur.Disabled && !s.revoked[ownerID] && (cur.AccessToken != "" || cur.RefreshToken != "" || cur.SessionToken != "") {
+			c = cur
+			fn := s.authFiles[ownerID]
+			s.mu.RUnlock()
+			fresh, changed, err := s.EnsureFreshCredential(c, req.HostCallbackID)
+			if err == nil {
+				if changed {
+					_ = s.persistCredential(fresh, fn)
+				}
+				return fresh, fn, nil
+			}
+		} else {
+			s.mu.RUnlock()
+		}
+	}
+
 	if len(req.StorageJSON) > 0 {
 		_ = json.Unmarshal(req.StorageJSON, &c)
 	}
@@ -830,16 +850,16 @@ func (s *Service) handleExecute(raw json.RawMessage) (any, error) {
 	}
 	defer s.active.Done()
 
-	cred, filename, err := s.selectCredential(req)
-	if err != nil {
-		return nil, err
-	}
 	proto, body := s.resolveRequestBody(req)
 	parsed, err := ParseRequest(proto, req.Model, body, s.getConfig(), req.Headers.Get("X-Codex-Service-Tier"))
 	if err != nil {
 		return nil, err
 	}
 	parsed.Stream = false
+	cred, filename, err := s.selectCredential(req, parsed)
+	if err != nil {
+		return nil, err
+	}
 
 	payload, err := s.ExecuteNonStream(cred, parsed, req.HostCallbackID)
 	if err != nil && isAuthExpiredErr(err) {
@@ -878,16 +898,16 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 	if req.StreamID == "" {
 		return nil, fail(400, "invalid_request", "downstream stream_id is required")
 	}
-	cred, filename, err := s.selectCredential(req)
-	if err != nil {
-		return nil, err
-	}
 	proto, body := s.resolveRequestBody(req)
 	parsed, err := ParseRequest(proto, req.Model, body, s.getConfig(), req.Headers.Get("X-Codex-Service-Tier"))
 	if err != nil {
 		return nil, err
 	}
 	parsed.Stream = true
+	cred, filename, err := s.selectCredential(req, parsed)
+	if err != nil {
+		return nil, err
+	}
 
 	// Run stream asynchronously after pre-flight validation; surface pre-first-chunk errors cleanly via ready chan.
 	ready := make(chan error, 1)

@@ -1430,3 +1430,202 @@ func TestUTLSTransportAndDesktopOAuthHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexCLIToolAliasingCustomApplyPatchAndStickyPinning(t *testing.T) {
+	dir := t.TempDir()
+	atA := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-cli-A",
+		},
+	})
+	atB := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-cli-B",
+		},
+	})
+
+	fh := newFakeHost()
+	var seenPrewarm map[string]any
+	var seenResumeCount int
+	var seenRespondAuth string
+	var seenRespondBodies []string
+	round := 0
+
+	fh.httpDo = func(method, reqURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method  string         `json:"method"`
+			Request map[string]any `json:"request"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			seenPrewarm = rpc.Request
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"thread": map[string]any{"id": "thr_cli_1"},
+			})}, nil
+		case RPCResume:
+			seenResumeCount++
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{})}, nil
+		case RPCAddUserMessage:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{
+				"turn": map[string]any{"id": "turn_cli_1"},
+			})}, nil
+		case RPCRespondServerRequest:
+			seenRespondAuth = headers.Get("Authorization")
+			seenRespondBodies = append(seenRespondBodies, string(mustJSON(rpc.Request)))
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		round++
+		if round == 1 {
+			lines := []string{
+				string(mustJSON(map[string]any{"result": map[string]any{"serverRequest": map[string]any{"itemToolCall": map[string]any{
+					"id": map[string]any{"string": "req_exec_1"},
+					"params": map[string]any{
+						"turnId":    "turn_cli_1",
+						"callId":    "call_exec_1",
+						"tool":      "client__exec_command",
+						"arguments": map[string]any{"cmd": "ls -la"},
+					},
+				}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"serverRequest": map[string]any{"itemToolCall": map[string]any{
+					"id": map[string]any{"string": "req_patch_2"},
+					"params": map[string]any{
+						"turnId":    "turn_cli_1",
+						"callId":    "call_patch_2",
+						"tool":      "client__apply_patch",
+						"arguments": map[string]any{"input": "*** Begin Patch\n*** End Patch"},
+					},
+				}}}})),
+			}
+			return "up_cli_1", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+		}
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn_cli_1", "itemId": "it_done", "delta": "Patched and verified."}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn_cli_1", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "up_cli_2", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\n"),
+	}))
+	credA := Credential{Type: ProviderID, ID: "cred-cli-A", AccessToken: atA, AccountID: "acct-cli-A"}
+	credB := Credential{Type: ProviderID, ID: "cred-cli-B", AccessToken: atB, AccountID: "acct-cli-B"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{"Provider": ProviderID, "FileName": "a.json", "RawJSON": mustJSON(credA)}))
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{"Provider": ProviderID, "FileName": "b.json", "RawJSON": mustJSON(credB)}))
+
+	codexTools := []any{
+		map[string]any{
+			"type": "function",
+			"name": "exec_command",
+			"description": "Run shell command",
+			"parameters": map[string]any{
+				"$schema":    "http://json-schema.org/draft-07/schema#",
+				"type":       "object",
+				"properties": map[string]any{"cmd": map[string]any{"type": "string"}},
+				"required":   []any{"cmd", "nonexistent_field"},
+			},
+		},
+		map[string]any{
+			"type":        "custom",
+			"name":        "apply_patch",
+			"description": "Apply a file patch",
+			"format": map[string]any{
+				"type":       "grammar",
+				"syntax":     "lark",
+				"definition": "start: begin_patch",
+			},
+		},
+	}
+
+	// Round 1 on Account A (Responses API)
+	res1, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-cli-A", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai-response",
+		Payload: mustJSON(map[string]any{
+			"model": "gpt-6.2-sol",
+			"tools": codexTools,
+			"input": "List files and apply patch",
+		}),
+		StorageJSON: mustJSON(credA),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Prewarm sandbox/approval, aliasing, and schema sanitization
+	if seenPrewarm["sandbox"] != "SANDBOX_MODE_READ_ONLY" || asString(asMap(seenPrewarm["approvalPolicy"])["string"]) != "ASK_FOR_APPROVAL_STRING_ON_REQUEST" {
+		t.Fatalf("expected READ_ONLY + ON_REQUEST when dynamicTools present, got sandbox=%v approval=%v", seenPrewarm["sandbox"], seenPrewarm["approvalPolicy"])
+	}
+	dVals := asMap(seenPrewarm["dynamicTools"])["values"].([]any)
+	fn0 := asMap(asMap(dVals[0])["function"])
+	fn1 := asMap(asMap(dVals[1])["function"])
+	if fn0["name"] != "client__exec_command" || fn1["name"] != "client__apply_patch" {
+		t.Fatalf("expected aliased wire tool names, got %v and %v", fn0["name"], fn1["name"])
+	}
+	schema0 := asMap(fn0["inputSchema"])
+	if _, hasDollar := schema0["$schema"]; hasDollar {
+		t.Fatalf("expected $schema stripped from inputSchema")
+	}
+	if reqs := schema0["required"].([]any); len(reqs) != 1 || reqs[0] != "cmd" {
+		t.Fatalf("expected invalid required key filtered out, got %v", reqs)
+	}
+	if !strings.Contains(asString(fn1["description"]), "start: begin_patch") {
+		t.Fatalf("expected custom tool grammar appended to description, got %q", fn1["description"])
+	}
+
+	// Verify Round 1 Responses output restored original names and emitted custom_tool_call for apply_patch!
+	var r1Obj map[string]any
+	_ = json.Unmarshal(res1.(ExecutorResponse).Payload, &r1Obj)
+	outs := r1Obj["output"].([]any)
+	if len(outs) != 2 {
+		t.Fatalf("expected 2 output items (function_call + custom_tool_call), got %+v", outs)
+	}
+	o0, o1 := asMap(outs[0]), asMap(outs[1])
+	if o0["type"] != "function_call" || o0["name"] != "exec_command" {
+		t.Fatalf("expected restored function_call exec_command, got %+v", o0)
+	}
+	if o1["type"] != "custom_tool_call" || o1["name"] != "apply_patch" || o1["input"] != "*** Begin Patch\n*** End Patch" {
+		t.Fatalf("expected custom_tool_call apply_patch with raw input, got %+v", o1)
+	}
+
+	// Round 2: CPA scheduler picks Account B, BUT sticky pinning MUST route back to Account A!
+	// Also tests both function_call_output + custom_tool_call_output + trailing user reminder!
+	res2, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-cli-B", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai-response",
+		Payload: mustJSON(map[string]any{
+			"model": "gpt-6.2-sol",
+			"tools": codexTools,
+			"input": []any{
+				map[string]any{"type": "function_call_output", "call_id": "call_exec_1", "output": "README.md\nmain.go"},
+				map[string]any{"type": "custom_tool_call_output", "call_id": "call_patch_2", "output": "Success. Updated 1 file."},
+				map[string]any{"role": "user", "content": "<system-reminder>keep it brief</system-reminder>"},
+			},
+		}),
+		StorageJSON: mustJSON(credB),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenResumeCount == 0 {
+		t.Fatalf("expected ThreadService/Resume before Attach in runResumedToolTurn")
+	}
+	if seenRespondAuth != "Bearer "+atA {
+		t.Fatalf("expected sticky pinning back to Account A on RespondServerRequest, got wrong auth header")
+	}
+	joinedResp := strings.Join(seenRespondBodies, "\n")
+	if !strings.Contains(joinedResp, "README.md") || !strings.Contains(joinedResp, "Success. Updated 1 file.") || !strings.Contains(joinedResp, "keep it brief") {
+		t.Fatalf("expected both tool outputs and trailing reminder in RespondServerRequest, got: %s", joinedResp)
+	}
+	var r2Obj map[string]any
+	_ = json.Unmarshal(res2.(ExecutorResponse).Payload, &r2Obj)
+	if r2Obj["output_text"] != "Patched and verified." {
+		t.Fatalf("unexpected Round 2 output: %+v", r2Obj)
+	}
+}

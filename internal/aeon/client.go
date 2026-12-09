@@ -270,6 +270,7 @@ type standbyEntry struct {
 
 type chainEntry struct {
 	threadID  string
+	credID    string
 	model     string
 	updatedAt time.Time
 }
@@ -287,6 +288,9 @@ type pendingTurn struct {
 	model              string
 	appliedServiceTier string
 	accountID          string
+	credID             string
+	toolAliasReverse   map[string]string
+	customTools        map[string]bool
 	calls              map[string]*pendingCall
 	answeredReqIDs     map[string]bool
 	inFlight           bool
@@ -296,6 +300,7 @@ type pendingTurn struct {
 type convThreadEntry struct {
 	threadID           string
 	accountID          string
+	credID             string
 	model              string
 	appliedServiceTier string
 	updatedAt          time.Time
@@ -392,13 +397,13 @@ func (sm *sessionManager) clearPending(threadID string) {
 	sm.clearPendingLocked(threadID)
 }
 
-func (sm *sessionManager) saveChain(respID, threadID, model string) {
+func (sm *sessionManager) saveChain(respID, threadID, credID, model string) {
 	if respID == "" || threadID == "" {
 		return
 	}
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	sm.chains[respID] = chainEntry{threadID: threadID, model: model, updatedAt: time.Now()}
+	sm.chains[respID] = chainEntry{threadID: threadID, credID: credID, model: model, updatedAt: time.Now()}
 	sm.pruneLocked()
 }
 
@@ -478,7 +483,7 @@ func (sm *sessionManager) checkoutConversationThread(accountID, prefixHash strin
 	return &cp, true
 }
 
-func (sm *sessionManager) saveConversationThread(hash, threadID, accountID, model, appliedTier string) {
+func (sm *sessionManager) saveConversationThread(hash, threadID, accountID, credID, model, appliedTier string) {
 	if hash == "" || threadID == "" {
 		return
 	}
@@ -487,12 +492,43 @@ func (sm *sessionManager) saveConversationThread(hash, threadID, accountID, mode
 	sm.convThreads[hash] = &convThreadEntry{
 		threadID:           threadID,
 		accountID:          accountID,
+		credID:             credID,
 		model:              model,
 		appliedServiceTier: appliedTier,
 		updatedAt:          time.Now(),
 		inFlight:           false,
 	}
 	sm.pruneLocked()
+}
+
+// findOwnerCredID returns the credential ID that owns an active parked tool turn,
+// previous_response_id chain, or conversation prefix thread so multi-account scheduling stays sticky.
+func (sm *sessionManager) findOwnerCredID(results []ToolResultItem, prevRespID, convHash string) string {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.pruneLocked()
+	for i := len(results) - 1; i >= 0; i-- {
+		cid := results[i].CallID
+		if cid == "" {
+			continue
+		}
+		if p := sm.pendingByCallID[cid]; p != nil && !p.inFlight && p.credID != "" {
+			if c := p.calls[cid]; c != nil && !c.answered {
+				return p.credID
+			}
+		}
+	}
+	if prevRespID != "" {
+		if ch, ok := sm.chains[prevRespID]; ok && ch.credID != "" {
+			return ch.credID
+		}
+	}
+	if convHash != "" {
+		if entry := sm.convThreads[convHash]; entry != nil && !entry.inFlight && entry.credID != "" {
+			return entry.credID
+		}
+	}
+	return ""
 }
 
 func (sm *sessionManager) releaseConversationThread(hash string, drop bool) {
@@ -540,7 +576,13 @@ func (sm *sessionManager) matchPendingToolResults(accountID string, results []To
 	return nil
 }
 
-func (sm *sessionManager) registerPendingToolCalls(accountID, threadID, turnID, model, tier string, calls []AeonToolCall, answeredReqIDs map[string]bool) {
+func (sm *sessionManager) registerPendingToolCalls(
+	accountID, credID, threadID, turnID, model, tier string,
+	calls []AeonToolCall,
+	answeredReqIDs map[string]bool,
+	toolAliasReverse map[string]string,
+	customTools map[string]bool,
+) {
 	if threadID == "" || len(calls) == 0 {
 		return
 	}
@@ -554,6 +596,9 @@ func (sm *sessionManager) registerPendingToolCalls(accountID, threadID, turnID, 
 			model:              model,
 			appliedServiceTier: tier,
 			accountID:          accountID,
+			credID:             credID,
+			toolAliasReverse:   map[string]string{},
+			customTools:        map[string]bool{},
 			calls:              map[string]*pendingCall{},
 			answeredReqIDs:     map[string]bool{},
 		}
@@ -564,6 +609,17 @@ func (sm *sessionManager) registerPendingToolCalls(accountID, threadID, turnID, 
 	}
 	if model != "" {
 		p.model = model
+	}
+	if credID != "" {
+		p.credID = credID
+	}
+	for k, v := range toolAliasReverse {
+		p.toolAliasReverse[k] = v
+	}
+	for k, v := range customTools {
+		if v {
+			p.customTools[k] = true
+		}
 	}
 	p.appliedServiceTier = tier
 	p.inFlight = false
@@ -601,6 +657,8 @@ type AeonToolCall struct {
 	Name          string
 	ArgumentsObj  map[string]any
 	ArgumentsJSON string
+	IsCustom      bool
+	CustomInput   string
 	ItemID        string
 }
 
@@ -630,6 +688,8 @@ type AeonExecOptions struct {
 	BaseInstructions       string
 	DeveloperInstructions  string
 	DynamicTools           []map[string]any
+	ToolAliasReverse       map[string]string
+	CustomTools            map[string]bool
 	ToolResults            []ToolResultItem
 	OutputSchema           map[string]any
 	ReasoningSummary       bool
@@ -716,14 +776,22 @@ func normalizeToolOutputItems(content any) []map[string]any {
 
 func (s *Service) prewarmAeonChild(cred Credential, opts AeonExecOptions) (threadID, appliedTier string, err error) {
 	tier := NormalizeServiceTier(opts.ServiceTier, "")
+	sandbox := "SANDBOX_MODE_DANGER_FULL_ACCESS"
+	approval := "ASK_FOR_APPROVAL_STRING_NEVER"
+	if len(opts.DynamicTools) > 0 {
+		// Force built-in cloud sandbox tools to ask for approval (which our proxy rejects)
+		// so the model always uses the client's dynamicTools instead of OpenAI's empty cloud container.
+		sandbox = "SANDBOX_MODE_READ_ONLY"
+		approval = "ASK_FOR_APPROVAL_STRING_ON_REQUEST"
+	}
 	req := map[string]any{
 		"ephemeral":                  true,
 		"threadSource":               "aeon_child",
 		"model":                      opts.Model,
 		"deferredEnvironment":        true,
 		"enableTokenUsageProjection": true,
-		"sandbox":                    "SANDBOX_MODE_DANGER_FULL_ACCESS",
-		"approvalPolicy":             map[string]any{"string": "ASK_FOR_APPROVAL_STRING_NEVER"},
+		"sandbox":                    sandbox,
+		"approvalPolicy":             map[string]any{"string": approval},
 		"config":                     map[string]any{"features": map[string]any{"flags": map[string]any{"apps": false}}},
 	}
 	if tier != "" {
@@ -1069,6 +1137,37 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 }
 
 func (s *Service) runResumedToolTurn(cred Credential, opts AeonExecOptions, pending *pendingTurn, onEvent func(AeonEvent) error) (bool, error) {
+	// Best-effort Resume before Attach so idle parked threads rehydrate cleanly after slow local tool execution.
+	_, _ = s.CallASBUnary(opts.CallbackID, RPCResume, map[string]any{
+		"threadId":     pending.threadID,
+		"wait":         true,
+		"sharedAccess": false,
+	}, cred)
+
+	// Merge alias/custom tool metadata recorded when the thread was created.
+	if len(pending.toolAliasReverse) > 0 {
+		merged := map[string]string{}
+		for k, v := range pending.toolAliasReverse {
+			merged[k] = v
+		}
+		for k, v := range opts.ToolAliasReverse {
+			merged[k] = v
+		}
+		opts.ToolAliasReverse = merged
+	}
+	if len(pending.customTools) > 0 {
+		merged := map[string]bool{}
+		for k, v := range pending.customTools {
+			merged[k] = v
+		}
+		for k, v := range opts.CustomTools {
+			if v {
+				merged[k] = true
+			}
+		}
+		opts.CustomTools = merged
+	}
+
 	attachBody := mustJSON(map[string]any{
 		"method":  RPCAttach,
 		"request": map[string]any{"threadId": pending.threadID},
@@ -1148,7 +1247,7 @@ func (s *Service) pumpAttachNDJSON(
 	var buf bytes.Buffer
 	const maxLineBytes = 4 * 1024 * 1024
 
-	// When tool calls arrive, give parallel tool calls a short settle window (250ms) then close Attach.
+	// When tool calls arrive, give parallel tool calls a settle window (650ms, reset per tool call) then close Attach.
 	var settleTimer *time.Timer
 	var settleMu sync.Mutex
 	parked := false
@@ -1159,7 +1258,7 @@ func (s *Service) pumpAttachNDJSON(
 		if settleTimer != nil {
 			settleTimer.Stop()
 		}
-		settleTimer = time.AfterFunc(250*time.Millisecond, func() {
+		settleTimer = time.AfterFunc(650*time.Millisecond, func() {
 			s.hostHTTPStreamClose(streamID)
 		})
 	}
@@ -1207,16 +1306,13 @@ func (s *Service) pumpAttachNDJSON(
 					turnID = pTurn
 				}
 				callID := sanitizeToolCallID(firstNonEmpty(asString(p["callId"]), reqID))
-				name := asString(p["tool"])
-				argsObj := map[string]any{}
-				argsJSON := "{}"
-				switch rawArgs := p["arguments"].(type) {
-				case string:
-					argsJSON = rawArgs
-					_ = json.Unmarshal([]byte(rawArgs), &argsObj)
-				case map[string]any:
-					argsObj = rawArgs
-					argsJSON = string(mustJSON(rawArgs))
+				rawName := asString(p["tool"])
+				name := restoreToolAlias(rawName, opts.ToolAliasReverse)
+				argsObj, argsJSON := normalizeToolCallArguments(p["arguments"])
+				isCustom := opts.CustomTools[name]
+				customInput := ""
+				if isCustom {
+					customInput = extractCustomToolInput(argsObj, p["arguments"])
 				}
 				tcEv := AeonToolCall{
 					Index:         len(collectedToolCalls),
@@ -1225,6 +1321,8 @@ func (s *Service) pumpAttachNDJSON(
 					Name:          name,
 					ArgumentsObj:  argsObj,
 					ArgumentsJSON: argsJSON,
+					IsCustom:      isCustom,
+					CustomInput:   customInput,
 					ItemID:        "fc_" + randHex(8),
 				}
 				collectedToolCalls = append(collectedToolCalls, tcEv)
@@ -1471,7 +1569,7 @@ func (s *Service) pumpAttachNDJSON(
 	settleMu.Unlock()
 
 	if isParked && len(collectedToolCalls) > 0 && !completed {
-		s.sessions.registerPendingToolCalls(cred.AccountID, threadID, turnID, effModel, appliedTier, collectedToolCalls, answeredReqIDs)
+		s.sessions.registerPendingToolCalls(cred.AccountID, cred.ID, threadID, turnID, effModel, appliedTier, collectedToolCalls, answeredReqIDs, opts.ToolAliasReverse, opts.CustomTools)
 		if err := onEvent(AeonEvent{
 			Type:           "turn_completed",
 			ThreadID:       threadID,
