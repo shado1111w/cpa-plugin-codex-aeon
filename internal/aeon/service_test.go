@@ -1882,3 +1882,78 @@ func TestAdditionalToolsNamespaceAndTrailingSkip(t *testing.T) {
 		t.Fatalf("expected live resumed NS_DONE after skipping trailing world_state/compaction, got %+v", r2Obj)
 	}
 }
+
+func TestProto3StringTokenUsageParsing(t *testing.T) {
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-tok",
+		},
+	})
+	fh := newFakeHost()
+	fh.httpDo = func(method, reqURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"thread": map[string]any{"id": "thr-tok"}})}, nil
+		case RPCAddUserMessage:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"turn": map[string]any{"id": "turn-tok"}})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn-tok", "itemId": "msg-tok", "delta": "Hello world"}}}}})),
+			// Exact Proto3 JSON encoding from Codex Cloud where int64 values are strings.
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"threadTokenUsageUpdated": map[string]any{"params": map[string]any{
+				"threadId": "thr-tok",
+				"turnId":   "turn-tok",
+				"tokenUsage": map[string]any{
+					"last": map[string]any{
+						"inputTokens":           "5860",
+						"cachedInputTokens":     "4992",
+						"cacheWriteInputTokens": "0",
+						"outputTokens":          "48",
+						"reasoningOutputTokens": "12",
+						"totalTokens":           "5908",
+					},
+				},
+			}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn-tok", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "st-tok", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\nwarm_pool: false\n"),
+	}))
+	cred := Credential{Type: ProviderID, ID: "cred-tok", AccessToken: at, AccountID: "acct-tok"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{"Provider": ProviderID, "FileName": "tok.json", "RawJSON": mustJSON(cred)}))
+
+	res, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-tok", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai-response",
+		Payload:     mustJSON(map[string]any{"model": "gpt-6.2-sol", "input": "hi"}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	_ = json.Unmarshal(res.(ExecutorResponse).Payload, &obj)
+	u := asMap(obj["usage"])
+	if int(asFloat(u["input_tokens"])) != 5860 || int(asFloat(u["output_tokens"])) != 48 || int(asFloat(u["total_tokens"])) != 5908 {
+		t.Fatalf("expected parsed proto3 string token usage, got %+v", u)
+	}
+	if int(asFloat(asMap(u["input_tokens_details"])["cached_tokens"])) != 4992 {
+		t.Fatalf("expected cached_tokens=4992, got %+v", u)
+	}
+	if int(asFloat(asMap(u["output_tokens_details"])["reasoning_tokens"])) != 12 {
+		t.Fatalf("expected reasoning_tokens=12, got %+v", u)
+	}
+}

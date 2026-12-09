@@ -1507,7 +1507,12 @@ func (s *Service) pumpAttachNDJSON(
 		}
 
 		if p := asMap(asMap(notif["threadTokenUsageUpdated"])["params"]); p != nil {
-			if last := asMap(asMap(p["tokenUsage"])["last"]); last != nil {
+			tu := asMap(p["tokenUsage"])
+			last := asMap(tu["last"])
+			if last == nil {
+				last = asMap(tu["total"])
+			}
+			if last != nil {
 				inTok := int64(asFloat(last["inputTokens"]))
 				outTok := int64(asFloat(last["outputTokens"]))
 				totTok := int64(asFloat(last["totalTokens"]))

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -748,6 +749,12 @@ func asFloat(v any) float64 {
 	case json.Number:
 		f, _ := n.Float64()
 		return f
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		if err == nil {
+			return f
+		}
+		return 0
 	default:
 		return 0
 	}

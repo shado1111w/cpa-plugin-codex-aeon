@@ -2265,15 +2265,20 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 		if len(toolCalls) > 0 {
 			stopReason = "tool_use"
 		}
-		var inTok, outTok int64
+		var inTok, cacheTok, outTok int64
 		if usage != nil {
 			inTok = usage.InputTokens
+			cacheTok = usage.CachedInputTokens
 			outTok = usage.OutputTokens
+		}
+		usageMap := map[string]any{"input_tokens": inTok, "output_tokens": outTok}
+		if cacheTok > 0 {
+			usageMap["cache_read_input_tokens"] = cacheTok
 		}
 		if err := emit(sseFrame("message_delta", map[string]any{
 			"type":  "message_delta",
 			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
-			"usage": map[string]any{"input_tokens": inTok, "output_tokens": outTok},
+			"usage": usageMap,
 		})); err != nil {
 			return err
 		}
