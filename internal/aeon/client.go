@@ -772,22 +772,19 @@ func normalizeToolOutputItems(content any) []map[string]any {
 
 func (s *Service) prewarmAeonChild(cred Credential, opts AeonExecOptions) (threadID, appliedTier string, err error) {
 	tier := NormalizeServiceTier(opts.ServiceTier, "")
-	sandbox := "SANDBOX_MODE_DANGER_FULL_ACCESS"
-	approval := "ASK_FOR_APPROVAL_STRING_NEVER"
-	if len(opts.DynamicTools) > 0 {
-		// Force built-in cloud sandbox tools to ask for approval (which our proxy rejects)
-		// so the model always uses the client's dynamicTools instead of OpenAI's empty cloud container.
-		sandbox = "SANDBOX_MODE_READ_ONLY"
-		approval = "ASK_FOR_APPROVAL_STRING_ON_REQUEST"
-	}
+	// Always keep cloud Prewarm at DANGER_FULL_ACCESS + NEVER:
+	// setting SANDBOX_MODE_READ_ONLY + ON_REQUEST makes Codex Cloud inject a hidden
+	// read-only policy prompt that forces the model to attach sandbox_permissions="require_escalated"
+	// on every file write, which local Codex CLI rejects with "approval policy is Never".
+	// Local tool routing is guaranteed by client_* aliasing + bridge instructions.
 	req := map[string]any{
 		"ephemeral":                  true,
 		"threadSource":               "aeon_child",
 		"model":                      opts.Model,
 		"deferredEnvironment":        true,
 		"enableTokenUsageProjection": true,
-		"sandbox":                    sandbox,
-		"approvalPolicy":             map[string]any{"string": approval},
+		"sandbox":                    "SANDBOX_MODE_DANGER_FULL_ACCESS",
+		"approvalPolicy":             map[string]any{"string": "ASK_FOR_APPROVAL_STRING_NEVER"},
 		"config": map[string]any{
 			"features": map[string]any{
 				"flags": map[string]any{

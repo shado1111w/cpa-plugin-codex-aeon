@@ -1559,9 +1559,10 @@ func TestCodexCLIToolAliasingCustomApplyPatchAndStickyPinning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify Prewarm sandbox/approval, aliasing, and schema sanitization
-	if seenPrewarm["sandbox"] != "SANDBOX_MODE_READ_ONLY" || asString(asMap(seenPrewarm["approvalPolicy"])["string"]) != "ASK_FOR_APPROVAL_STRING_ON_REQUEST" {
-		t.Fatalf("expected READ_ONLY + ON_REQUEST when dynamicTools present, got sandbox=%v approval=%v", seenPrewarm["sandbox"], seenPrewarm["approvalPolicy"])
+	// Verify Prewarm stays DANGER_FULL_ACCESS + NEVER (so cloud doesn't inject read-only prompt
+	// forcing sandbox_permissions="require_escalated"), while aliasing and schema sanitization apply.
+	if seenPrewarm["sandbox"] != "SANDBOX_MODE_DANGER_FULL_ACCESS" || asString(asMap(seenPrewarm["approvalPolicy"])["string"]) != "ASK_FOR_APPROVAL_STRING_NEVER" {
+		t.Fatalf("expected DANGER_FULL_ACCESS + NEVER to avoid read-only escalation poisoning, got sandbox=%v approval=%v", seenPrewarm["sandbox"], seenPrewarm["approvalPolicy"])
 	}
 	dVals := asMap(seenPrewarm["dynamicTools"])["values"].([]any)
 	fn0 := asMap(asMap(dVals[0])["function"])
