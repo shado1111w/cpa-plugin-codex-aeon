@@ -23,21 +23,29 @@ type ToolResultItem struct {
 	IsError bool
 }
 
+// ToolBridgeEntry records the outbound wire name -> client tool mapping (including namespace & custom kind).
+type ToolBridgeEntry struct {
+	WireName        string
+	ClientName      string
+	ClientNamespace string
+	Kind            string // "function" or "custom"
+	Aliased         bool
+}
+
 // ParsedRequest is the protocol-agnostic representation of an inbound OpenAI/Responses/Claude request.
 type ParsedRequest struct {
-	Protocol              string // "openai", "openai-response", "claude"
-	RequestedModel        string
-	Model                 string
-	Effort                string
-	ServiceTier           string
-	Stream                bool
-	Store                 bool
-	PreviousResponseID    string
-	BaseInstructions      string
-	DeveloperInstructions string
+	Protocol               string // "openai", "openai-response", "claude"
+	RequestedModel         string
+	Model                  string
+	Effort                 string
+	ServiceTier            string
+	Stream                 bool
+	Store                  bool
+	PreviousResponseID     string
+	BaseInstructions       string
+	DeveloperInstructions  string
 	DynamicTools           []map[string]any
-	ToolAliasReverse       map[string]string
-	CustomTools            map[string]bool
+	ToolRegistry           map[string]ToolBridgeEntry
 	ToolResults            []ToolResultItem
 	InputItems             []map[string]any
 	LatestInputItems       []map[string]any
@@ -202,54 +210,130 @@ func resolveServiceTier(body map[string]any, headerTier, defaultTier string) str
 	return NormalizeServiceTier(defaultTier, "")
 }
 
-const clientToolAliasPrefix = "client__"
-
 // reservedCloudToolNames lists Codex Cloud built-in sandbox / orchestration tool names.
 // Sending a dynamicTool with any of these raw names causes Codex Cloud to shadow it with its
 // built-in cloud tool (failing with "no execution environment is selected"). We transparently
-// alias them to "client__<name>" outbound and restore "<name>" on inbound itemToolCall.
+// alias them to "client_<name>" (or "client_<ns>__<name>" for namespaced tools) outbound and
+// restore the exact client name, namespace, and custom/function kind on inbound itemToolCall.
 var reservedCloudToolNames = map[string]bool{
-	"exec_command":       true,
-	"write_stdin":        true,
-	"shell":              true,
-	"shell_command":      true,
-	"exec":               true,
-	"bash":               true,
-	"apply_patch":        true,
-	"patch":              true,
-	"update_plan":        true,
-	"view_image":         true,
-	"request_user_input": true,
-	"web_search":         true,
-	"js_repl":            true,
+	"exec":                        true,
+	"wait":                        true,
+	"exec_command":                true,
+	"write_stdin":                 true,
+	"apply_patch":                 true,
+	"patch":                       true,
+	"shell":                       true,
+	"shell_command":               true,
+	"local_shell":                 true,
+	"container_exec":              true,
+	"bash":                        true,
+	"request_user_input":          true,
+	"request_user_input_async":    true,
+	"send_message_to_user_async":  true,
+	"update_plan":                 true,
+	"view_image":                  true,
+	"web_search":                  true,
+	"search_tool_bm25":            true,
+	"tool_search":                 true,
+	"sleep":                       true,
+	"js_repl":                     true,
+	"spawn_agent":                 true,
+	"send_input":                  true,
+	"send_message":                true,
+	"followup_task":               true,
+	"interrupt_agent":             true,
+	"list_agents":                 true,
+	"wait_agent":                  true,
+	"close_agent":                 true,
+	"resume_agent":                true,
 	"list_mcp_resources":          true,
 	"list_mcp_resource_templates": true,
 	"read_mcp_resource":           true,
 	"wait_for_environment":        true,
-	"request_user_input_async":    true,
-	"send_message_to_user_async":  true,
-	"spawn_agent":                 true,
-	"send_input":         true,
-	"wait":               true,
-	"close_agent":        true,
-	"read_file":          true,
-	"write_file":         true,
-	"edit_file":          true,
+	"read_file":                   true,
+	"write_file":                  true,
+	"edit_file":                   true,
 }
 
-func restoreToolAlias(rawName string, reverse map[string]string) string {
-	if reverse != nil {
-		if orig, ok := reverse[rawName]; ok && orig != "" {
-			return orig
+var skipTrailingInputTypes = map[string]bool{
+	"additional_tools": true,
+	"reasoning":        true,
+	"compaction":       true,
+	"item_reference":   true,
+	"world_state":      true,
+}
+
+func sanitizeDynamicToolName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "client_tool"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed) + 1)
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
 		}
 	}
-	if strings.HasPrefix(rawName, clientToolAliasPrefix) {
-		cand := strings.TrimPrefix(rawName, clientToolAliasPrefix)
-		if reservedCloudToolNames[strings.ToLower(cand)] {
-			return cand
+	out := b.String()
+	if out == "" {
+		return "client_tool"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		return "_" + out
+	}
+	return out
+}
+
+func resolveToolBridgeEntry(rawName string, registry map[string]ToolBridgeEntry) ToolBridgeEntry {
+	if registry != nil {
+		if entry, ok := registry[rawName]; ok {
+			return entry
 		}
 	}
-	return rawName
+	for _, prefix := range []string{"client__", "client_"} {
+		if strings.HasPrefix(rawName, prefix) {
+			cand := strings.TrimPrefix(rawName, prefix)
+			if reservedCloudToolNames[strings.ToLower(cand)] {
+				return ToolBridgeEntry{WireName: rawName, ClientName: cand, Kind: "function", Aliased: true}
+			}
+		}
+	}
+	return ToolBridgeEntry{WireName: rawName, ClientName: rawName, Kind: "function"}
+}
+
+func buildToolBridgeInstructions(bridged []ToolBridgeEntry) string {
+	if len(bridged) == 0 {
+		return ""
+	}
+	var lines []string
+	lines = append(lines,
+		"LOCAL CLIENT TOOL EXECUTION BRIDGE (CRITICAL):",
+		"- This session is proxied to the user's local machine. There is NO cloud execution environment attached (`No execution environment is selected for this turn` occurs if built-in cloud `tools.exec_command`, `tools.apply_patch`, `tools.write_stdin`, `tools.view_image`, `tools.wait`, or cloud `collaboration.*` / `clock.*` are called directly).",
+		"- ALL local/client actions MUST be invoked through the bridged `tools.<name>(...)` dynamic tools below:",
+	)
+	for _, entry := range bridged {
+		display := entry.ClientName
+		if entry.ClientNamespace != "" {
+			display = entry.ClientNamespace + "." + entry.ClientName
+		}
+		if entry.Kind == "custom" {
+			lines = append(lines, fmt.Sprintf(
+				"- Client custom tool `%s` -> call `await tools.%s({ input: \"<raw %s source text>\" })`. Pass raw source text in `input`; it executes on the user's local machine.",
+				display, entry.WireName, entry.ClientName,
+			))
+		} else {
+			lines = append(lines, fmt.Sprintf(
+				"- Client tool `%s` -> call `await tools.%s(...)`.",
+				display, entry.WireName,
+			))
+		}
+	}
+	lines = append(lines, "- NEVER answer `No execution environment is selected for this turn` without invoking the bridged `tools.client_*` dynamic tool first.")
+	return strings.Join(lines, "\n")
 }
 
 func normalizeToolCallArguments(raw any) (map[string]any, string) {
@@ -291,7 +375,7 @@ func extractCustomToolInput(argsObj map[string]any, rawArgs any) string {
 		}
 	}
 	if argsObj != nil {
-		for _, k := range []string{"input", "patch", "text", "content", "code", "command"} {
+		for _, k := range []string{"input", "code", "script", "source", "patch", "text", "content", "command"} {
 			if s, ok := argsObj[k].(string); ok {
 				return s
 			}
@@ -389,145 +473,229 @@ func sanitizeSchemaNode(node map[string]any) map[string]any {
 	return out
 }
 
-func normalizeDynamicTools(rawTools any, toolChoice any) (dynamicTools []map[string]any, aliasReverse map[string]string, customTools map[string]bool, hint string) {
+func normalizeDynamicTools(rawTools any, toolChoice any) (dynamicTools []map[string]any, toolRegistry map[string]ToolBridgeEntry, bridgeInstructions string, toolChoiceHint string) {
 	if s, ok := toolChoice.(string); ok && strings.EqualFold(s, "none") {
-		return nil, nil, nil, ""
+		return nil, nil, "", ""
 	}
 	if m := asMap(toolChoice); m != nil && strings.EqualFold(asString(m["type"]), "none") {
-		return nil, nil, nil, ""
+		return nil, nil, "", ""
 	}
 
-	list, _ := rawTools.([]any)
-	aliasForward := map[string]string{}
-	aliasReverse = map[string]string{}
-	customTools = map[string]bool{}
-	seen := map[string]bool{}
-	var aliasNotes []string
+	toolRegistry = map[string]ToolBridgeEntry{}
+	var bridgedEntries []ToolBridgeEntry
+	seenClientKeys := map[string]bool{}
+	usedWireNames := map[string]bool{}
 
-	for _, raw := range list {
-		t := asMap(raw)
-		if t == nil {
-			continue
-		}
-		var name, desc string
-		var schema any
-		var deferLoading bool
-		isCustom := false
-
-		tType := strings.ToLower(asString(t["type"]))
-		if fn := asMap(t["function"]); tType == "function" && fn != nil {
-			name = asString(fn["name"])
-			desc = asString(fn["description"])
-			schema = fn["parameters"]
-			deferLoading, _ = t["defer_loading"].(bool)
-			if !deferLoading {
-				deferLoading, _ = fn["defer_loading"].(bool)
+	var visit func(list []any, parentNamespace string)
+	visit = func(list []any, parentNamespace string) {
+		for _, raw := range list {
+			t := asMap(raw)
+			if t == nil {
+				continue
 			}
-		} else if tType == "custom" && asString(t["name"]) != "" {
-			isCustom = true
-			name = asString(t["name"])
-			desc = asString(t["description"])
-			deferLoading, _ = t["defer_loading"].(bool)
-			inputDesc := "Raw text payload for " + name + "."
-			if fmtObj := asMap(t["format"]); fmtObj != nil {
-				if def := asString(fmtObj["definition"]); def != "" {
-					syntax := firstNonEmpty(asString(fmtObj["syntax"]), asString(fmtObj["type"]), "text")
-					if desc != "" {
-						desc += "\n\n"
+			tType := strings.ToLower(asString(t["type"]))
+			if tType == "namespace" {
+				if sub, ok := t["tools"].([]any); ok {
+					ns := strings.TrimSpace(asString(t["name"]))
+					nextNs := parentNamespace
+					if ns != "" && ns != "functions" {
+						if parentNamespace != "" {
+							nextNs = parentNamespace + "." + ns
+						} else {
+							nextNs = ns
+						}
+					} else if ns == "functions" {
+						nextNs = ""
 					}
-					desc += fmt.Sprintf("Input format (%s):\n%s", syntax, def)
-					inputDesc = fmt.Sprintf("Raw %s payload strictly matching the %s specification in the description.", name, syntax)
+					visit(sub, nextNs)
+				}
+				continue
+			}
+
+			kind := "function"
+			var clientName, desc string
+			var schema any
+			var fmtObj map[string]any
+			var deferLoading bool
+
+			if fn := asMap(t["function"]); tType == "function" && fn != nil {
+				clientName = strings.TrimSpace(asString(fn["name"]))
+				desc = asString(fn["description"])
+				schema = fn["parameters"]
+				deferLoading, _ = t["defer_loading"].(bool)
+				if !deferLoading {
+					deferLoading, _ = fn["defer_loading"].(bool)
+				}
+			} else if tType == "custom" && strings.TrimSpace(asString(t["name"])) != "" {
+				kind = "custom"
+				clientName = strings.TrimSpace(asString(t["name"]))
+				desc = asString(t["description"])
+				fmtObj = asMap(t["format"])
+				deferLoading, _ = t["defer_loading"].(bool)
+			} else if n := strings.TrimSpace(asString(t["name"])); n != "" && (tType == "function" || tType == "" || t["input_schema"] != nil || t["parameters"] != nil) {
+				clientName = n
+				desc = asString(t["description"])
+				schema = t["parameters"]
+				if schema == nil {
+					schema = t["input_schema"]
+				}
+				deferLoading, _ = t["defer_loading"].(bool)
+			} else {
+				continue
+			}
+
+			if clientName == "" {
+				continue
+			}
+			rawNs := strings.TrimSpace(asString(t["namespace"]))
+			clientNamespace := parentNamespace
+			if rawNs != "" && rawNs != "functions" {
+				clientNamespace = rawNs
+			}
+			clientKey := clientNamespace + "\x00" + clientName
+			if seenClientKeys[clientKey] {
+				continue
+			}
+			seenClientKeys[clientKey] = true
+
+			aliased := kind == "custom" || clientNamespace != "" || reservedCloudToolNames[strings.ToLower(clientName)]
+			baseWire := clientName
+			if aliased {
+				if clientNamespace != "" {
+					baseWire = sanitizeDynamicToolName("client_" + clientNamespace + "__" + clientName)
+				} else {
+					baseWire = sanitizeDynamicToolName("client_" + clientName)
 				}
 			}
-			schema = map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"input": map[string]any{
-						"type":        "string",
-						"description": inputDesc,
+			wireName := baseWire
+			for suffix := 2; usedWireNames[wireName]; suffix++ {
+				wireName = fmt.Sprintf("%s_%d", baseWire, suffix)
+			}
+			usedWireNames[wireName] = true
+
+			displayTarget := clientName
+			if clientNamespace != "" {
+				displayTarget = clientNamespace + "." + clientName
+			}
+
+			var inputSchema map[string]any
+			var finalDesc string
+			if kind == "custom" {
+				inputDesc := fmt.Sprintf("Raw text input for %s.", clientName)
+				if fmtObj != nil {
+					syntax := firstNonEmpty(asString(fmtObj["syntax"]), asString(fmtObj["type"]), "custom")
+					if strings.EqualFold(asString(fmtObj["type"]), "grammar") {
+						inputDesc = fmt.Sprintf("Raw source text matching the %s format for %s (do not wrap in markdown fences).", syntax, clientName)
+					}
+					if def := asString(fmtObj["definition"]); def != "" {
+						if desc != "" {
+							desc += "\n\n"
+						}
+						desc += fmt.Sprintf("Input format (%s):\n%s", syntax, def)
+					}
+				}
+				inputSchema = map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"input": map[string]any{
+							"type":        "string",
+							"description": inputDesc,
+						},
 					},
-				},
-				"required": []any{"input"},
+					"required":             []any{"input"},
+					"additionalProperties": false,
+				}
+				prefix := fmt.Sprintf("[CLIENT LOCAL CUSTOM TOOL -> %s] Pass raw source text in the \"input\" string field. Executes on the user's local machine (NOT the cloud sandbox).", displayTarget)
+				if desc != "" {
+					finalDesc = prefix + "\n\n" + desc
+				} else {
+					finalDesc = prefix
+				}
+			} else {
+				inputSchema = sanitizeToolSchema(schema)
+				if aliased {
+					prefix := fmt.Sprintf("[CLIENT LOCAL TOOL -> %s] Executes on the user's local machine.", displayTarget)
+					if desc != "" {
+						finalDesc = prefix + "\n\n" + desc
+					} else {
+						finalDesc = prefix
+					}
+				} else {
+					finalDesc = desc
+				}
 			}
-		} else if n := asString(t["name"]); n != "" && (tType == "function" || tType == "" || t["input_schema"] != nil || t["parameters"] != nil) {
-			name = n
-			desc = asString(t["description"])
-			schema = t["parameters"]
-			if schema == nil {
-				schema = t["input_schema"]
+
+			fnSpec := map[string]any{
+				"name":        wireName,
+				"description": finalDesc,
+				"inputSchema": inputSchema,
 			}
-			deferLoading, _ = t["defer_loading"].(bool)
-		} else {
-			continue
-		}
+			if deferLoading {
+				fnSpec["deferLoading"] = true
+			}
+			dynamicTools = append(dynamicTools, map[string]any{"function": fnSpec})
 
-		if name == "" || seen[name] {
-			continue
+			entry := ToolBridgeEntry{
+				WireName:        wireName,
+				ClientName:      clientName,
+				ClientNamespace: clientNamespace,
+				Kind:            kind,
+				Aliased:         aliased,
+			}
+			toolRegistry[wireName] = entry
+			if aliased {
+				bridgedEntries = append(bridgedEntries, entry)
+			}
 		}
-		seen[name] = true
-		if isCustom {
-			customTools[name] = true
-		}
-
-		wireName := name
-		if reservedCloudToolNames[strings.ToLower(name)] {
-			wireName = clientToolAliasPrefix + name
-			aliasForward[name] = wireName
-			aliasReverse[wireName] = name
-			aliasNotes = append(aliasNotes, fmt.Sprintf("`%s` -> `%s`", name, wireName))
-		}
-
-		inputSchema := sanitizeToolSchema(schema)
-		fnSpec := map[string]any{
-			"name":        wireName,
-			"description": desc,
-			"inputSchema": inputSchema,
-		}
-		if deferLoading {
-			fnSpec["deferLoading"] = true
-		}
-		dynamicTools = append(dynamicTools, map[string]any{"function": fnSpec})
 	}
 
-	var hints []string
-	if len(aliasNotes) > 0 {
-		hints = append(hints, fmt.Sprintf(
-			"IMPORTANT: Built-in cloud sandbox tools have no execution environment and will fail. Always invoke the client-provided dynamic tools instead (%s).",
-			strings.Join(aliasNotes, ", "),
-		))
+	if list, ok := rawTools.([]any); ok {
+		visit(list, "")
 	}
+
+	resolveChoiceName := func(rawTarget string) string {
+		clean := strings.TrimSpace(rawTarget)
+		if clean == "" {
+			return ""
+		}
+		for _, entry := range toolRegistry {
+			full := entry.ClientName
+			if entry.ClientNamespace != "" {
+				full = entry.ClientNamespace + "." + entry.ClientName
+			}
+			if clean == entry.WireName || clean == entry.ClientName || clean == full {
+				return entry.WireName
+			}
+		}
+		return clean
+	}
+
 	if len(dynamicTools) > 0 && toolChoice != nil {
-		mapName := func(orig string) string {
-			if aliased, ok := aliasForward[orig]; ok {
-				return aliased
-			}
-			return orig
-		}
 		if s, ok := toolChoice.(string); ok && strings.EqualFold(s, "required") {
-			hints = append(hints, "You must call at least one of the provided tools to fulfill this request.")
+			toolChoiceHint = "You must call at least one of the provided tools to fulfill this request."
 		} else if m := asMap(toolChoice); m != nil {
 			switch strings.ToLower(asString(m["type"])) {
 			case "any":
-				hints = append(hints, "You must call at least one of the provided tools to fulfill this request.")
+				toolChoiceHint = "You must call at least one of the provided tools to fulfill this request."
 			case "function":
-				target := firstNonEmpty(asString(asMap(m["function"])["name"]), asString(m["name"]))
+				target := resolveChoiceName(firstNonEmpty(asString(asMap(m["function"])["name"]), asString(m["name"])))
 				if target != "" {
-					hints = append(hints, fmt.Sprintf("You must call the tool `%s` to fulfill this request.", mapName(target)))
+					toolChoiceHint = fmt.Sprintf("You must call the tool `%s` to fulfill this request.", target)
 				}
 			case "tool", "custom":
-				if target := asString(m["name"]); target != "" {
-					hints = append(hints, fmt.Sprintf("You must call the tool `%s` to fulfill this request.", mapName(target)))
+				target := resolveChoiceName(asString(m["name"]))
+				if target != "" {
+					toolChoiceHint = fmt.Sprintf("You must call the tool `%s` to fulfill this request.", target)
 				}
 			}
 		}
 	}
-	if len(aliasReverse) == 0 {
-		aliasReverse = nil
+
+	bridgeInstructions = buildToolBridgeInstructions(bridgedEntries)
+	if len(toolRegistry) == 0 {
+		toolRegistry = nil
 	}
-	if len(customTools) == 0 {
-		customTools = nil
-	}
-	return dynamicTools, aliasReverse, customTools, strings.Join(hints, "\n")
+	return dynamicTools, toolRegistry, bridgeInstructions, toolChoiceHint
 }
 
 func splitInstructions(sysParts, devParts []string, hasTools bool, toolChoiceHint string) (baseInstr, devInstr string) {
@@ -770,7 +938,22 @@ func formatTurnsToInput(turns []convTurn, latestOnly bool) []map[string]any {
 
 func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTier string, stream, store bool, cfg Config) ParsedRequest {
 	prevID := asString(body["previous_response_id"])
-	dynamicTools, aliasReverse, customTools, hint := normalizeDynamicTools(body["tools"], body["tool_choice"])
+
+	var allRawTools []any
+	if rawList, ok := body["tools"].([]any); ok {
+		allRawTools = append(allRawTools, rawList...)
+	}
+	if inpList, ok := body["input"].([]any); ok {
+		for _, raw := range inpList {
+			item := asMap(raw)
+			if item != nil && asString(item["type"]) == "additional_tools" {
+				if extra, ok := item["tools"].([]any); ok {
+					allRawTools = append(allRawTools, extra...)
+				}
+			}
+		}
+	}
+	dynamicTools, toolRegistry, bridgeInstr, hint := normalizeDynamicTools(allRawTools, body["tool_choice"])
 
 	var sysParts, devParts []string
 	if instr := asString(body["instructions"]); instr != "" {
@@ -793,23 +976,41 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 			if item == nil {
 				continue
 			}
-			switch asString(item["type"]) {
+			itType := asString(item["type"])
+			if skipTrailingInputTypes[itType] {
+				continue
+			}
+			switch itType {
 			case "function_call":
 				args := firstNonEmpty(asString(item["arguments"]), "{}")
-				turns = append(turns, convTurn{role: "assistant", text: fmt.Sprintf("[Function Call %s]: %s", asString(item["name"]), args)})
+				fullName := asString(item["name"])
+				if ns := asString(item["namespace"]); ns != "" {
+					fullName = ns + "." + fullName
+				}
+				turns = append(turns, convTurn{role: "assistant", text: fmt.Sprintf("[Function Call %s]: %s", fullName, args)})
 				continue
 			case "custom_tool_call":
 				rawIn := asString(item["input"])
-				turns = append(turns, convTurn{role: "assistant", text: fmt.Sprintf("[Custom Tool Call %s]: %s", asString(item["name"]), rawIn)})
+				fullName := asString(item["name"])
+				if ns := asString(item["namespace"]); ns != "" {
+					fullName = ns + "." + fullName
+				}
+				turns = append(turns, convTurn{role: "assistant", text: fmt.Sprintf("[Custom Tool Call %s]: %s", fullName, rawIn)})
 				continue
 			case "function_call_output", "custom_tool_call_output":
+				label := "Function Output"
+				if itType == "custom_tool_call_output" {
+					label = "Custom Tool Output"
+				}
 				var outStr string
 				if s, ok := item["output"].(string); ok {
 					outStr = s
+				} else if txt, _ := extractTextAndImages(item["output"]); txt != "" {
+					outStr = txt
 				} else {
 					outStr = string(mustJSON(item["output"]))
 				}
-				turns = append(turns, convTurn{role: "tool", text: fmt.Sprintf("[Tool Output %s]: %s", asString(item["call_id"]), outStr)})
+				turns = append(turns, convTurn{role: "tool", text: fmt.Sprintf("[%s %s]: %s", label, asString(item["call_id"]), outStr)})
 				continue
 			}
 			role := strings.ToLower(firstNonEmpty(asString(item["role"]), "user"))
@@ -835,6 +1036,9 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 				break
 			}
 			itType := asString(item["type"])
+			if skipTrailingInputTypes[itType] {
+				continue
+			}
 			if itType == "function_call_output" || itType == "custom_tool_call_output" {
 				foundOutput = true
 				toolResults = append([]ToolResultItem{{
@@ -862,6 +1066,15 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 			} else {
 				toolResults[lastIdx].Content = []any{toolResults[lastIdx].Content, note}
 			}
+		}
+	}
+
+	if bridgeInstr != "" {
+		devParts = append(devParts, bridgeInstr)
+		if len(sysParts) > 0 {
+			sysParts = append([]string{
+				"IMPORTANT: Local client tools are bridged as `tools.client_*` dynamic tools (see developer instructions). Never call cloud built-in execution tools directly.",
+			}, sysParts...)
 		}
 	}
 
@@ -894,8 +1107,7 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 		BaseInstructions:       baseInstr,
 		DeveloperInstructions:  devInstr,
 		DynamicTools:           dynamicTools,
-		ToolAliasReverse:       aliasReverse,
-		CustomTools:            customTools,
+		ToolRegistry:           toolRegistry,
 		ToolResults:            toolResults,
 		InputItems:             formatTurnsToInput(turns, prevID != ""),
 		LatestInputItems:       latestItems,
@@ -915,7 +1127,7 @@ func parseChatBody(body map[string]any, rawModel, model, effort, serviceTier str
 			includeUsage = v
 		}
 	}
-	dynamicTools, aliasReverse, customTools, hint := normalizeDynamicTools(body["tools"], body["tool_choice"])
+	dynamicTools, toolRegistry, bridgeInstr, hint := normalizeDynamicTools(body["tools"], body["tool_choice"])
 
 	var sysParts, devParts []string
 	var turns []convTurn
@@ -973,6 +1185,10 @@ func parseChatBody(body map[string]any, rawModel, model, effort, serviceTier str
 		}
 	}
 
+	if bridgeInstr != "" {
+		devParts = append(devParts, bridgeInstr)
+	}
+
 	baseInstr, devInstr := splitInstructions(sysParts, devParts, len(dynamicTools) > 0, hint)
 	var outSchema map[string]any
 	if rf := asMap(body["response_format"]); rf != nil && asString(rf["type"]) == "json_schema" {
@@ -993,8 +1209,7 @@ func parseChatBody(body map[string]any, rawModel, model, effort, serviceTier str
 		BaseInstructions:       baseInstr,
 		DeveloperInstructions:  devInstr,
 		DynamicTools:           dynamicTools,
-		ToolAliasReverse:       aliasReverse,
-		CustomTools:            customTools,
+		ToolRegistry:           toolRegistry,
 		ToolResults:            toolResults,
 		InputItems:             formatTurnsToInput(turns, false),
 		LatestInputItems:       latestItems,
@@ -1008,7 +1223,7 @@ func parseChatBody(body map[string]any, rawModel, model, effort, serviceTier str
 }
 
 func parseClaudeBody(body map[string]any, rawModel, model, effort, serviceTier string, stream, store bool, cfg Config) ParsedRequest {
-	dynamicTools, aliasReverse, customTools, hint := normalizeDynamicTools(body["tools"], body["tool_choice"])
+	dynamicTools, toolRegistry, bridgeInstr, hint := normalizeDynamicTools(body["tools"], body["tool_choice"])
 
 	var sysParts []string
 	switch sys := body["system"].(type) {
@@ -1071,6 +1286,10 @@ func parseClaudeBody(body map[string]any, rawModel, model, effort, serviceTier s
 		}
 	}
 
+	if bridgeInstr != "" {
+		sysParts = append(sysParts, bridgeInstr)
+	}
+
 	baseInstr, devInstr := splitInstructions(sysParts, nil, len(dynamicTools) > 0, hint)
 	cfgFP := computeConfigFingerprint(model, serviceTier, baseInstr, devInstr, dynamicTools)
 	prefixHash, latestItems, filtered := computeTurnChainInfo(turns, cfgFP, len(toolResults) > 0)
@@ -1085,8 +1304,7 @@ func parseClaudeBody(body map[string]any, rawModel, model, effort, serviceTier s
 		BaseInstructions:       baseInstr,
 		DeveloperInstructions:  devInstr,
 		DynamicTools:           dynamicTools,
-		ToolAliasReverse:       aliasReverse,
-		CustomTools:            customTools,
+		ToolRegistry:           toolRegistry,
 		ToolResults:            toolResults,
 		InputItems:             formatTurnsToInput(turns, false),
 		LatestInputItems:       latestItems,
@@ -1194,24 +1412,32 @@ func buildResponsesObject(id string, createdAt int64, model, effort, serviceTier
 	}
 	for _, tc := range toolCalls {
 		if tc.IsCustom {
-			output = append(output, map[string]any{
+			item := map[string]any{
 				"id":      tc.ItemID,
 				"type":    "custom_tool_call",
 				"status":  "completed",
 				"call_id": tc.CallID,
 				"name":    tc.Name,
 				"input":   tc.CustomInput,
-			})
+			}
+			if tc.Namespace != "" {
+				item["namespace"] = tc.Namespace
+			}
+			output = append(output, item)
 			continue
 		}
-		output = append(output, map[string]any{
+		item := map[string]any{
 			"id":        tc.ItemID,
 			"type":      "function_call",
 			"status":    "completed",
 			"call_id":   tc.CallID,
 			"name":      tc.Name,
 			"arguments": tc.ArgumentsJSON,
-		})
+		}
+		if tc.Namespace != "" {
+			item["namespace"] = tc.Namespace
+		}
+		output = append(output, item)
 	}
 	tierOut := serviceTier
 	if tierOut == "" {
@@ -1320,8 +1546,7 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 		BaseInstructions:       parsed.BaseInstructions,
 		DeveloperInstructions:  parsed.DeveloperInstructions,
 		DynamicTools:           parsed.DynamicTools,
-		ToolAliasReverse:       parsed.ToolAliasReverse,
-		CustomTools:            parsed.CustomTools,
+		ToolRegistry:           parsed.ToolRegistry,
 		ToolResults:            parsed.ToolResults,
 		OutputSchema:           parsed.OutputSchema,
 		ReasoningSummary:       parsed.ReasoningSummary,
@@ -1405,7 +1630,9 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 		}
 		for _, tc := range toolCalls {
 			input := tc.ArgumentsObj
-			if input == nil {
+			if tc.IsCustom {
+				input = map[string]any{"input": tc.CustomInput}
+			} else if input == nil {
 				input = map[string]any{}
 			}
 			content = append(content, map[string]any{
@@ -1771,8 +1998,7 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 		BaseInstructions:       parsed.BaseInstructions,
 		DeveloperInstructions:  parsed.DeveloperInstructions,
 		DynamicTools:           parsed.DynamicTools,
-		ToolAliasReverse:       parsed.ToolAliasReverse,
-		CustomTools:            parsed.CustomTools,
+		ToolRegistry:           parsed.ToolRegistry,
 		ToolResults:            parsed.ToolResults,
 		OutputSchema:           parsed.OutputSchema,
 		ReasoningSummary:       parsed.ReasoningSummary,
@@ -1847,9 +2073,15 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 				outIdx := nextOutputIdx
 				nextOutputIdx++
 				if tc.IsCustom {
+					addedItem := map[string]any{"id": tc.ItemID, "type": "custom_tool_call", "status": "in_progress", "call_id": tc.CallID, "name": tc.Name, "input": ""}
+					doneItem := map[string]any{"id": tc.ItemID, "type": "custom_tool_call", "status": "completed", "call_id": tc.CallID, "name": tc.Name, "input": tc.CustomInput}
+					if tc.Namespace != "" {
+						addedItem["namespace"] = tc.Namespace
+						doneItem["namespace"] = tc.Namespace
+					}
 					if err := emit(sseFrame("response.output_item.added", map[string]any{
 						"type": "response.output_item.added", "sequence_number": seq, "output_index": outIdx,
-						"item": map[string]any{"id": tc.ItemID, "type": "custom_tool_call", "status": "in_progress", "call_id": tc.CallID, "name": tc.Name, "input": ""},
+						"item": addedItem,
 					})); err != nil {
 						return err
 					}
@@ -1870,16 +2102,22 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 					seq++
 					if err := emit(sseFrame("response.output_item.done", map[string]any{
 						"type": "response.output_item.done", "sequence_number": seq, "output_index": outIdx,
-						"item": map[string]any{"id": tc.ItemID, "type": "custom_tool_call", "status": "completed", "call_id": tc.CallID, "name": tc.Name, "input": tc.CustomInput},
+						"item": doneItem,
 					})); err != nil {
 						return err
 					}
 					seq++
 					break
 				}
+				addedItem := map[string]any{"id": tc.ItemID, "type": "function_call", "status": "in_progress", "call_id": tc.CallID, "name": tc.Name, "arguments": ""}
+				doneItem := map[string]any{"id": tc.ItemID, "type": "function_call", "status": "completed", "call_id": tc.CallID, "name": tc.Name, "arguments": tc.ArgumentsJSON}
+				if tc.Namespace != "" {
+					addedItem["namespace"] = tc.Namespace
+					doneItem["namespace"] = tc.Namespace
+				}
 				if err := emit(sseFrame("response.output_item.added", map[string]any{
 					"type": "response.output_item.added", "sequence_number": seq, "output_index": outIdx,
-					"item": map[string]any{"id": tc.ItemID, "type": "function_call", "status": "in_progress", "call_id": tc.CallID, "name": tc.Name, "arguments": ""},
+					"item": addedItem,
 				})); err != nil {
 					return err
 				}
@@ -1900,7 +2138,7 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 				seq++
 				if err := emit(sseFrame("response.output_item.done", map[string]any{
 					"type": "response.output_item.done", "sequence_number": seq, "output_index": outIdx,
-					"item": map[string]any{"id": tc.ItemID, "type": "function_call", "status": "completed", "call_id": tc.CallID, "name": tc.Name, "arguments": tc.ArgumentsJSON},
+					"item": doneItem,
 				})); err != nil {
 					return err
 				}
@@ -1915,6 +2153,9 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 					return err
 				}
 				argsJSON := firstNonEmpty(tc.ArgumentsJSON, "{}")
+				if tc.IsCustom {
+					argsJSON = string(mustJSON(map[string]any{"input": tc.CustomInput}))
+				}
 				if err := emit(sseFrame("content_block_delta", map[string]any{
 					"type": "content_block_delta", "index": idx,
 					"delta": map[string]any{"type": "input_json_delta", "partial_json": argsJSON},

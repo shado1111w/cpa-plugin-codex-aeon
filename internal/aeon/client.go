@@ -289,8 +289,7 @@ type pendingTurn struct {
 	appliedServiceTier string
 	accountID          string
 	credID             string
-	toolAliasReverse   map[string]string
-	customTools        map[string]bool
+	toolRegistry       map[string]ToolBridgeEntry
 	calls              map[string]*pendingCall
 	answeredReqIDs     map[string]bool
 	inFlight           bool
@@ -584,8 +583,7 @@ func (sm *sessionManager) registerPendingToolCalls(
 	accountID, credID, threadID, turnID, model, tier string,
 	calls []AeonToolCall,
 	answeredReqIDs map[string]bool,
-	toolAliasReverse map[string]string,
-	customTools map[string]bool,
+	toolRegistry map[string]ToolBridgeEntry,
 ) {
 	if threadID == "" || len(calls) == 0 {
 		return
@@ -601,8 +599,7 @@ func (sm *sessionManager) registerPendingToolCalls(
 			appliedServiceTier: tier,
 			accountID:          accountID,
 			credID:             credID,
-			toolAliasReverse:   map[string]string{},
-			customTools:        map[string]bool{},
+			toolRegistry:       map[string]ToolBridgeEntry{},
 			calls:              map[string]*pendingCall{},
 			answeredReqIDs:     map[string]bool{},
 		}
@@ -617,13 +614,8 @@ func (sm *sessionManager) registerPendingToolCalls(
 	if credID != "" {
 		p.credID = credID
 	}
-	for k, v := range toolAliasReverse {
-		p.toolAliasReverse[k] = v
-	}
-	for k, v := range customTools {
-		if v {
-			p.customTools[k] = true
-		}
+	for k, v := range toolRegistry {
+		p.toolRegistry[k] = v
 	}
 	p.appliedServiceTier = tier
 	p.inFlight = false
@@ -659,6 +651,7 @@ type AeonToolCall struct {
 	CallID        string
 	RequestID     string
 	Name          string
+	Namespace     string
 	ArgumentsObj  map[string]any
 	ArgumentsJSON string
 	IsCustom      bool
@@ -692,8 +685,7 @@ type AeonExecOptions struct {
 	BaseInstructions       string
 	DeveloperInstructions  string
 	DynamicTools           []map[string]any
-	ToolAliasReverse       map[string]string
-	CustomTools            map[string]bool
+	ToolRegistry           map[string]ToolBridgeEntry
 	ToolResults            []ToolResultItem
 	OutputSchema           map[string]any
 	ReasoningSummary       bool
@@ -1157,28 +1149,16 @@ func (s *Service) runResumedToolTurn(cred Credential, opts AeonExecOptions, pend
 		"sharedAccess": false,
 	}, cred)
 
-	// Merge alias/custom tool metadata recorded when the thread was created.
-	if len(pending.toolAliasReverse) > 0 {
-		merged := map[string]string{}
-		for k, v := range pending.toolAliasReverse {
+	// Merge bridged tool metadata recorded when the thread was created.
+	if len(pending.toolRegistry) > 0 {
+		merged := map[string]ToolBridgeEntry{}
+		for k, v := range pending.toolRegistry {
 			merged[k] = v
 		}
-		for k, v := range opts.ToolAliasReverse {
+		for k, v := range opts.ToolRegistry {
 			merged[k] = v
 		}
-		opts.ToolAliasReverse = merged
-	}
-	if len(pending.customTools) > 0 {
-		merged := map[string]bool{}
-		for k, v := range pending.customTools {
-			merged[k] = v
-		}
-		for k, v := range opts.CustomTools {
-			if v {
-				merged[k] = true
-			}
-		}
-		opts.CustomTools = merged
+		opts.ToolRegistry = merged
 	}
 
 	attachBody := mustJSON(map[string]any{
@@ -1347,23 +1327,26 @@ func (s *Service) pumpAttachNDJSON(
 				}
 				callID := sanitizeToolCallID(firstNonEmpty(asString(p["callId"]), reqID))
 				rawName := asString(p["tool"])
-				name := restoreToolAlias(rawName, opts.ToolAliasReverse)
+				entry := resolveToolBridgeEntry(rawName, opts.ToolRegistry)
 				argsObj, argsJSON := normalizeToolCallArguments(p["arguments"])
-				isCustom := opts.CustomTools[name]
+				isCustom := entry.Kind == "custom"
 				customInput := ""
+				itemPrefix := "fc_"
 				if isCustom {
 					customInput = extractCustomToolInput(argsObj, p["arguments"])
+					itemPrefix = "ctc_"
 				}
 				tcEv := AeonToolCall{
 					Index:         len(collectedToolCalls),
 					CallID:        callID,
 					RequestID:     reqID,
-					Name:          name,
+					Name:          entry.ClientName,
+					Namespace:     entry.ClientNamespace,
 					ArgumentsObj:  argsObj,
 					ArgumentsJSON: argsJSON,
 					IsCustom:      isCustom,
 					CustomInput:   customInput,
-					ItemID:        "fc_" + randHex(8),
+					ItemID:        itemPrefix + randHex(8),
 				}
 				collectedToolCalls = append(collectedToolCalls, tcEv)
 				if err := onEvent(AeonEvent{Type: "tool_call", ToolCall: &tcEv}); err != nil {
@@ -1647,7 +1630,7 @@ func (s *Service) pumpAttachNDJSON(
 	settleMu.Unlock()
 
 	if isParked && len(collectedToolCalls) > 0 && !completed {
-		s.sessions.registerPendingToolCalls(cred.AccountID, cred.ID, threadID, turnID, effModel, appliedTier, collectedToolCalls, answeredReqIDs, opts.ToolAliasReverse, opts.CustomTools)
+		s.sessions.registerPendingToolCalls(cred.AccountID, cred.ID, threadID, turnID, effModel, appliedTier, collectedToolCalls, answeredReqIDs, opts.ToolRegistry)
 		if err := onEvent(AeonEvent{
 			Type:           "turn_completed",
 			ThreadID:       threadID,

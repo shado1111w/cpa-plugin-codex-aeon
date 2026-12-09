@@ -1488,7 +1488,7 @@ func TestCodexCLIToolAliasingCustomApplyPatchAndStickyPinning(t *testing.T) {
 					"params": map[string]any{
 						"turnId":    "turn_cli_1",
 						"callId":    "call_exec_1",
-						"tool":      "client__exec_command",
+						"tool":      "client_exec_command",
 						"arguments": map[string]any{"cmd": "ls -la"},
 					},
 				}}}})),
@@ -1497,7 +1497,7 @@ func TestCodexCLIToolAliasingCustomApplyPatchAndStickyPinning(t *testing.T) {
 					"params": map[string]any{
 						"turnId":    "turn_cli_1",
 						"callId":    "call_patch_2",
-						"tool":      "client__apply_patch",
+						"tool":      "client_apply_patch",
 						"arguments": map[string]any{"input": "*** Begin Patch\n*** End Patch"},
 					},
 				}}}})),
@@ -1566,7 +1566,7 @@ func TestCodexCLIToolAliasingCustomApplyPatchAndStickyPinning(t *testing.T) {
 	dVals := asMap(seenPrewarm["dynamicTools"])["values"].([]any)
 	fn0 := asMap(asMap(dVals[0])["function"])
 	fn1 := asMap(asMap(dVals[1])["function"])
-	if fn0["name"] != "client__exec_command" || fn1["name"] != "client__apply_patch" {
+	if fn0["name"] != "client_exec_command" || fn1["name"] != "client_apply_patch" {
 		t.Fatalf("expected aliased wire tool names, got %v and %v", fn0["name"], fn1["name"])
 	}
 	schema0 := asMap(fn0["inputSchema"])
@@ -1737,5 +1737,148 @@ func TestPromptPollutionSuppressionAndCommentaryFiltering(t *testing.T) {
 	content2 := asString(asMap(asMap(chat2["choices"].([]any)[0])["message"])["content"])
 	if content2 != "fallback text" {
 		t.Fatalf("expected commentary-only fallback text, got %q", content2)
+	}
+}
+
+func TestAdditionalToolsNamespaceAndTrailingSkip(t *testing.T) {
+	dir := t.TempDir()
+	at := makeFakeJWT(map[string]any{
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-ns",
+		},
+	})
+	fh := newFakeHost()
+	var seenPrewarm map[string]any
+	round := 0
+	fh.httpDo = func(method, reqURL string, headers http.Header, body []byte) (hostHTTPResponse, error) {
+		var rpc struct {
+			Method  string         `json:"method"`
+			Request map[string]any `json:"request"`
+		}
+		_ = json.Unmarshal(body, &rpc)
+		switch rpc.Method {
+		case RPCPrewarm:
+			seenPrewarm = rpc.Request
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"thread": map[string]any{"id": "thr-ns"}})}, nil
+		case RPCResume:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{})}, nil
+		case RPCAddUserMessage:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"turn": map[string]any{"id": "turn-ns"}})}, nil
+		case RPCRespondServerRequest:
+			return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{})}, nil
+		}
+		return hostHTTPResponse{StatusCode: 404}, nil
+	}
+	fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+		round++
+		if round == 1 {
+			lines := []string{
+				string(mustJSON(map[string]any{"result": map[string]any{"serverRequest": map[string]any{"itemToolCall": map[string]any{
+					"id": map[string]any{"string": "req-ns-1"},
+					"params": map[string]any{
+						"turnId":    "turn-ns",
+						"callId":    "call-ns-1",
+						"tool":      "client_collaboration__send_message",
+						"arguments": map[string]any{"target": "/root", "message": "hello"},
+					},
+				}}}})),
+			}
+			return "st-ns-1", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+		}
+		lines := []string{
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn-ns", "itemId": "msg-ns", "delta": "NS_DONE"}}}}})),
+			string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn-ns", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+		}
+		return "st-ns-2", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+	}
+
+	svc := NewService()
+	svc.SetHost(fh.call)
+	_, _ = svc.Handle("plugin.register", mustJSON(map[string]any{
+		"config_yaml": []byte("data_dir: " + filepath.Join(dir, "data") + "\ndirect_utls: false\nwarm_pool: false\n"),
+	}))
+	cred := Credential{Type: ProviderID, ID: "cred-ns", AccessToken: at, AccountID: "acct-ns"}
+	_, _ = svc.Handle("auth.parse", mustJSON(map[string]any{"Provider": ProviderID, "FileName": "ns.json", "RawJSON": mustJSON(cred)}))
+
+	addToolsItem := map[string]any{
+		"type": "additional_tools",
+		"tools": []any{
+			map[string]any{
+				"type": "namespace",
+				"name": "functions",
+				"tools": []any{
+					map[string]any{"type": "custom", "name": "exec", "description": "Run JS code", "format": map[string]any{"type": "grammar", "syntax": "lark"}},
+					map[string]any{"type": "function", "name": "read", "description": "Read plain tool", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}},
+				},
+			},
+			map[string]any{
+				"type": "namespace",
+				"name": "collaboration",
+				"tools": []any{
+					map[string]any{"type": "function", "name": "send_message", "description": "Send message", "parameters": map[string]any{"type": "object", "properties": map[string]any{"target": map[string]any{"type": "string"}, "message": map[string]any{"type": "string"}}}},
+				},
+			},
+		},
+	}
+
+	// Round 1: additional_tools + namespaces
+	res1, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-ns", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai-response",
+		Payload: mustJSON(map[string]any{
+			"model":        "gpt-6.2-sol",
+			"instructions": "Codex system prompt",
+			"tool_choice":  map[string]any{"type": "function", "name": "collaboration.send_message"},
+			"input":        []any{addToolsItem, map[string]any{"type": "world_state", "state": "ok"}, map[string]any{"role": "user", "content": "Send hello"}},
+		}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dVals := asMap(seenPrewarm["dynamicTools"])["values"].([]any)
+	var wireNames []string
+	for _, raw := range dVals {
+		wireNames = append(wireNames, asString(asMap(asMap(raw)["function"])["name"]))
+	}
+	if strings.Join(wireNames, ",") != "client_exec,read,client_collaboration__send_message" {
+		t.Fatalf("unexpected flattened wire names: %v", wireNames)
+	}
+	if !strings.Contains(asString(seenPrewarm["baseInstructions"]), "tools.client_*") {
+		t.Fatalf("expected top-of-system bridge notice, got %q", seenPrewarm["baseInstructions"])
+	}
+	if !strings.Contains(asString(seenPrewarm["developerInstructions"]), "client_collaboration__send_message") {
+		t.Fatalf("expected tool_choice + bridge hint in developerInstructions, got %q", seenPrewarm["developerInstructions"])
+	}
+	var r1Obj map[string]any
+	_ = json.Unmarshal(res1.(ExecutorResponse).Payload, &r1Obj)
+	o0 := asMap(r1Obj["output"].([]any)[0])
+	if o0["type"] != "function_call" || o0["name"] != "send_message" || o0["namespace"] != "collaboration" {
+		t.Fatalf("expected restored namespaced function_call, got %+v", o0)
+	}
+
+	// Round 2: trailing world_state & compaction after function_call_output MUST be skipped so live continuation matches!
+	res2, err := svc.Handle("executor.execute", mustJSON(ExecutorRequest{
+		AuthID: "cred-ns", AuthProvider: ProviderID, Model: "gpt-6.2-sol", Format: "openai-response",
+		Payload: mustJSON(map[string]any{
+			"model": "gpt-6.2-sol",
+			"input": []any{
+				addToolsItem,
+				map[string]any{"role": "user", "content": "Send hello"},
+				map[string]any{"type": "function_call", "call_id": "call-ns-1", "name": "send_message", "namespace": "collaboration", "arguments": "{\"target\":\"/root\"}"},
+				map[string]any{"type": "function_call_output", "call_id": "call-ns-1", "output": []any{map[string]any{"type": "input_text", "text": "sent"}}},
+				map[string]any{"type": "world_state", "cwd": "/tmp"},
+				map[string]any{"type": "compaction", "summary": "ok"},
+			},
+		}),
+		StorageJSON: mustJSON(cred),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r2Obj map[string]any
+	_ = json.Unmarshal(res2.(ExecutorResponse).Payload, &r2Obj)
+	if r2Obj["output_text"] != "NS_DONE" {
+		t.Fatalf("expected live resumed NS_DONE after skipping trailing world_state/compaction, got %+v", r2Obj)
 	}
 }
