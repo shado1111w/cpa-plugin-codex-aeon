@@ -7,13 +7,26 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+)
+
+const (
+	defaultAttachIdleTimeout = 120 * time.Second
+	maxAddUserMessageBytes   = 4*1024*1024 - 256*1024 // 3.75 MiB forwarding ceiling (4 MiB minus 256 KiB envelope headroom)
+)
+
+var (
+	errStreamIdleTimeout = errors.New("ASB Attach stream idle read timeout")
+	defaultAddRetryDelay = []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
 )
 
 type hostHTTPResponse struct {
@@ -143,6 +156,43 @@ func (s *Service) hostHTTPStreamRead(streamID string) (hostHTTPStreamRead, error
 	return chunk, nil
 }
 
+func (s *Service) attachIdleTimeoutDuration() time.Duration {
+	s.mu.RLock()
+	d := s.attachIdleTimeout
+	s.mu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return defaultAttachIdleTimeout
+}
+
+func (s *Service) addUserMessageRetryDelays() []time.Duration {
+	s.mu.RLock()
+	delays := s.addRetryDelays
+	s.mu.RUnlock()
+	if delays != nil {
+		return delays
+	}
+	return defaultAddRetryDelay
+}
+
+func (s *Service) readStreamWithIdleTimeout(streamID string, timeout time.Duration) (hostHTTPStreamRead, error) {
+	if timeout <= 0 {
+		timeout = defaultAttachIdleTimeout
+	}
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(timeout, func() {
+		timedOut.Store(true)
+		s.hostHTTPStreamClose(streamID)
+	})
+	chunk, err := s.hostHTTPStreamRead(streamID)
+	timer.Stop()
+	if timedOut.Load() {
+		return hostHTTPStreamRead{Error: errStreamIdleTimeout.Error()}, errStreamIdleTimeout
+	}
+	return chunk, err
+}
+
 func (s *Service) hostHTTPStreamClose(streamID string) {
 	if streamID == "" {
 		return
@@ -186,8 +236,8 @@ func buildASBHeaders(cred Credential, accept string) http.Header {
 		"Originator":           []string{CodexOriginator},
 		"User-Agent":           []string{CodexUserAgent},
 	}
-	if cred.AccountID != "" {
-		h.Set("ChatGPT-Account-Id", cred.AccountID)
+	if acctID := resolveUpstreamAccountID(cred); acctID != "" {
+		h.Set("ChatGPT-Account-Id", acctID)
 	}
 	return h
 }
@@ -418,6 +468,41 @@ func (sm *sessionManager) getChain(respID string) (chainEntry, bool) {
 	defer sm.mu.Unlock()
 	e, ok := sm.chains[respID]
 	return e, ok
+}
+
+func (sm *sessionManager) deleteChain(respID string) {
+	if respID == "" {
+		return
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	delete(sm.chains, respID)
+}
+
+func (sm *sessionManager) dropThread(threadID string) {
+	if threadID == "" {
+		return
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	for k, v := range sm.chains {
+		if v.threadID == threadID {
+			delete(sm.chains, k)
+		}
+	}
+	for k, v := range sm.convThreads {
+		if v != nil && v.threadID == threadID {
+			delete(sm.convThreads, k)
+		}
+	}
+	kept := sm.standby[:0]
+	for _, e := range sm.standby {
+		if e.threadID != threadID {
+			kept = append(kept, e)
+		}
+	}
+	sm.standby = kept
+	sm.clearPendingLocked(threadID)
 }
 
 func (sm *sessionManager) popStandby(key string) (standbyEntry, bool) {
@@ -659,19 +744,31 @@ type AeonToolCall struct {
 	ItemID        string
 }
 
+type AeonGeneratedImage struct {
+	ID            string
+	ResultBase64  string
+	MediaType     string
+	RevisedPrompt string
+}
+
 type AeonEvent struct {
-	Type           string // "thread_ready", "reasoning_delta", "text_delta", "tool_call", "agent_message_completed", "token_usage", "turn_completed"
+	Type           string // "thread_ready", "model_rerouted", "reasoning_delta", "text_delta", "tool_call", "image_generated", "agent_message_completed", "token_usage", "turn_completed"
 	ThreadID       string
 	TurnID         string
 	ItemID         string
 	Delta          string
 	Text           string
 	ToolCall       *AeonToolCall
+	Image          *AeonGeneratedImage
 	Usage          *AeonUsage
 	EffectiveModel string
+	ReroutedFrom   string
+	ReroutedTo     string
+	ReroutedReason string
 	ServiceTier    string
 	StopReason     string
 	Error          string
+	TurnError      *APIError
 }
 
 type AeonExecOptions struct {
@@ -680,6 +777,7 @@ type AeonExecOptions struct {
 	Effort                 string
 	ServiceTier            string
 	InputItems             []map[string]any
+	FullInputItems         []map[string]any
 	LatestInputItems       []map[string]any
 	ConversationPrefixHash string
 	BaseInstructions       string
@@ -873,6 +971,150 @@ func (s *Service) interruptTurnBestEffort(cred Credential, threadID, turnID stri
 	}()
 }
 
+func extractNullableString(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		return firstNonEmpty(asString(v["string"]), asString(v["value"]))
+	default:
+		return ""
+	}
+}
+
+func parseRateLimitWindow(raw any) *RateLimitWindow {
+	m := asMap(raw)
+	if len(m) == 0 {
+		return nil
+	}
+	used := asFloat(m["usedPercent"])
+	if used == 0 {
+		used = asFloat(m["used_percent"])
+	}
+	resetAt := int64(asFloat(m["resetsAt"]))
+	if resetAt == 0 {
+		resetAt = int64(asFloat(m["resetAt"]))
+	}
+	if resetAt == 0 {
+		resetAt = int64(asFloat(m["reset_at"]))
+	}
+	if resetAt == 0 {
+		if after := int64(asFloat(m["resetAfterSeconds"])); after > 0 {
+			resetAt = time.Now().Unix() + after
+		}
+	}
+	winMins := int(asFloat(m["windowDurationMins"]))
+	if winMins == 0 {
+		winMins = int(asFloat(m["window_duration_mins"]))
+	}
+	if winMins == 0 {
+		if winSec := int(asFloat(m["windowDurationSeconds"])); winSec > 0 {
+			winMins = winSec / 60
+		}
+	}
+	return &RateLimitWindow{
+		UsedPercent:        used,
+		ResetAt:            resetAt,
+		WindowDurationMins: winMins,
+	}
+}
+
+func parseCreditsInfo(raw any) *CreditsInfo {
+	m := asMap(raw)
+	if len(m) == 0 {
+		return nil
+	}
+	hasCredits, _ := m["hasCredits"].(bool)
+	if !hasCredits {
+		hasCredits, _ = m["has_credits"].(bool)
+	}
+	unlimited, _ := m["unlimited"].(bool)
+	var balance string
+	switch b := m["balance"].(type) {
+	case string:
+		balance = strings.TrimSpace(b)
+	case map[string]any:
+		balance = extractNullableString(b)
+	case float64:
+		balance = fmt.Sprintf("%.2f", b)
+	case int:
+		balance = fmt.Sprintf("%d", b)
+	case int64:
+		balance = fmt.Sprintf("%d", b)
+	}
+	if !hasCredits && !unlimited && balance == "" {
+		return nil
+	}
+	return &CreditsInfo{
+		HasCredits: hasCredits,
+		Unlimited:  unlimited,
+		Balance:    balance,
+	}
+}
+
+// ReadAccountRateLimits queries DiscoveryService/ReadAccountRateLimits and returns advisory Codex quota windows.
+// Note: These windows are strictly advisory (aside) for UI display; aeon_child is never auto-disabled at 100%.
+func (s *Service) ReadAccountRateLimits(cred Credential, callbackID string) (*AccountRateLimits, error) {
+	res, err := s.CallASBUnary(callbackID, RPCReadRateLimits, map[string]any{}, cred)
+	if err != nil {
+		return nil, err
+	}
+
+	var snap map[string]any
+	limitID := "codex"
+	if byID := asMap(res["rateLimitsByLimitId"]); byID != nil {
+		if vals := asMap(byID["values"]); vals != nil {
+			if codex := asMap(vals["codex"]); codex != nil {
+				snap = codex
+				limitID = "codex"
+			} else {
+				for k, v := range vals {
+					if m := asMap(v); m != nil {
+						snap = m
+						limitID = k
+						break
+					}
+				}
+			}
+		} else if codex := asMap(byID["codex"]); codex != nil {
+			snap = codex
+			limitID = "codex"
+		}
+	}
+	if snap == nil {
+		if rl := asMap(res["rateLimits"]); rl != nil {
+			snap = rl
+		} else {
+			snap = res
+		}
+	}
+	if lid := extractNullableString(snap["limitId"]); lid != "" {
+		limitID = lid
+	}
+
+	out := &AccountRateLimits{
+		LimitID:              limitID,
+		PlanType:             firstNonEmpty(extractNullableString(snap["planType"]), extractNullableString(snap["plan_type"]), cred.Plan),
+		RateLimitReachedType: firstNonEmpty(extractNullableString(snap["rateLimitReachedType"]), extractNullableString(snap["rate_limit_reached_type"])),
+		Primary:              parseRateLimitWindow(snap["primary"]),
+		Secondary:            parseRateLimitWindow(snap["secondary"]),
+		Credits:              parseCreditsInfo(snap["credits"]),
+		FetchedAt:            time.Now().UnixMilli(),
+		AdvisoryOnly:         true,
+		Note:                 "codex 窗口仅作展示参考（aside），7d 达 100% 不会自动禁用 aeon_child 账号",
+	}
+
+	if cred.ID != "" {
+		s.rateLimitsMu.Lock()
+		if s.rateLimits == nil {
+			s.rateLimits = map[string]*AccountRateLimits{}
+		}
+		s.rateLimits[cred.ID] = out
+		s.rateLimitsMu.Unlock()
+	}
+	return out, nil
+}
+
 // ListLiveModels queries Codex Cloud DiscoveryService/ListModels for the live model catalog.
 func (s *Service) ListLiveModels(cred Credential, callbackID string) ([]ModelConfig, error) {
 	res, err := s.CallASBUnary(callbackID, RPCListModels, map[string]any{"limit": 100}, cred)
@@ -986,6 +1228,273 @@ func containsStr(list []string, target string) bool {
 	return false
 }
 
+func isThreadAccessOrMissingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := err.(*APIError); ok {
+		if apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound {
+			return true
+		}
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "unknown thread") ||
+		strings.Contains(low, "thread not found") ||
+		strings.Contains(low, "thread access denied") ||
+		strings.Contains(low, "is archived")
+}
+
+func isThreadBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := err.(*APIError); ok {
+		if apiErr.Status == http.StatusConflict || apiErr.Code == "thread_busy" {
+			return true
+		}
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "thread_busy") ||
+		strings.Contains(low, "thread is busy") ||
+		strings.Contains(low, "already has an active turn")
+}
+
+func isTransientAddUserMessageError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isThreadAccessOrMissingError(err) || isThreadBusyError(err) {
+		return false
+	}
+	if apiErr, ok := err.(*APIError); ok {
+		if apiErr.Code == "transient_transport" {
+			return true
+		}
+		if apiErr.Status >= 500 && apiErr.Retryable {
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+func extractCodexErrorInfo(errObj map[string]any) string {
+	if errObj == nil {
+		return ""
+	}
+	raw, ok := errObj["codexErrorInfo"]
+	if !ok || raw == nil {
+		return ""
+	}
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		if s := firstNonEmpty(asString(v["string"]), asString(v["code"]), asString(v["type"]), asString(v["name"])); s != "" {
+			return s
+		}
+		for k, sub := range v {
+			if subStr := asString(sub); subStr != "" {
+				return k + ":" + subStr
+			}
+			if strings.TrimSpace(k) != "" {
+				return k
+			}
+		}
+	}
+	return ""
+}
+
+func classifyCodexError(errObj map[string]any, fallbackMsg, extraDetails string) (apiErr *APIError, classified bool) {
+	msg := firstNonEmpty(asString(errObj["message"]), fallbackMsg, "Cloud turn error")
+	details := firstNonEmpty(asString(errObj["additionalDetails"]), extraDetails)
+	if details != "" && !strings.Contains(msg, details) {
+		msg = msg + ": " + details
+	}
+	info := extractCodexErrorInfo(errObj)
+	probe := strings.ToUpper(strings.TrimSpace(info))
+	if probe == "" {
+		probe = strings.ToUpper(details + " " + msg)
+	}
+	switch {
+	case strings.Contains(probe, "SERVER_OVERLOADED") || strings.Contains(probe, "OVERLOADED") || strings.Contains(probe, "CAPACITY"):
+		return &APIError{
+			Status:    http.StatusServiceUnavailable,
+			Code:      "server_overloaded",
+			Message:   msg,
+			Retryable: true,
+		}, true
+	case strings.Contains(probe, "USAGE_LIMIT") || strings.Contains(probe, "RATE_LIMIT"):
+		return &APIError{
+			Status:           http.StatusTooManyRequests,
+			Code:             "rate_limit_exceeded",
+			Message:          msg,
+			Retryable:        true,
+			CredentialScoped: true,
+		}, true
+	case strings.Contains(probe, "UNAUTHORIZED") || strings.Contains(probe, "UNAUTHENTICATED") || strings.Contains(probe, "AUTH"):
+		return &APIError{
+			Status:           http.StatusUnauthorized,
+			Code:             "auth_expired",
+			Message:          msg,
+			Retryable:        false,
+			CredentialScoped: true,
+		}, true
+	case strings.Contains(probe, "CONTEXT_WINDOW") || strings.Contains(probe, "TOO_LONG"):
+		return &APIError{
+			Status:    http.StatusBadRequest,
+			Code:      "context_length_exceeded",
+			Message:   msg,
+			Retryable: false,
+		}, true
+	default:
+		return fail(http.StatusBadGateway, "upstream_error", msg), false
+	}
+}
+
+const imageOmittedPlaceholder = "[image omitted: message exceeded 4 MiB limit]"
+
+func isImageInputItem(item map[string]any) bool {
+	if item == nil {
+		return false
+	}
+	return item["image"] != nil || item["inputImage"] != nil
+}
+
+// trimAddUserMessageImages enforces the 4 MiB forwarding ceiling (minus 256 KiB envelope headroom).
+// When multiple images are present and the serialized RPC exceeds limitBytes, it replaces the oldest
+// images sequentially with imageOmittedPlaceholder while preserving the newest image whenever possible.
+// If the message with only the single newest image still exceeds limitBytes, it returns HTTP 413.
+func trimAddUserMessageImages(addReq map[string]any, limitBytes int) error {
+	if limitBytes <= 0 {
+		limitBytes = maxAddUserMessageBytes
+	}
+	measure := func() int {
+		return len(mustJSON(map[string]any{
+			"method":  RPCAddUserMessage,
+			"request": addReq,
+		}))
+	}
+	curSize := measure()
+	if curSize <= limitBytes {
+		return nil
+	}
+
+	inputMap := asMap(addReq["input"])
+	if inputMap == nil {
+		return fail(http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("AddUserMessage payload exceeds 4 MiB limit (%d > %d bytes)", curSize, limitBytes))
+	}
+
+	var values []map[string]any
+	switch rawVals := inputMap["values"].(type) {
+	case []map[string]any:
+		values = make([]map[string]any, len(rawVals))
+		copy(values, rawVals)
+	case []any:
+		values = make([]map[string]any, 0, len(rawVals))
+		for _, el := range rawVals {
+			if m := asMap(el); m != nil {
+				values = append(values, m)
+			}
+		}
+	}
+
+	var imgIndices []int
+	for i, it := range values {
+		if isImageInputItem(it) {
+			imgIndices = append(imgIndices, i)
+		}
+	}
+
+	if len(imgIndices) > 1 {
+		// Copy inputMap so we don't mutate caller maps in-place.
+		clonedInput := make(map[string]any, len(inputMap))
+		for k, v := range inputMap {
+			clonedInput[k] = v
+		}
+		clonedInput["values"] = values
+		addReq["input"] = clonedInput
+
+		// Replace oldest images first, stopping before the newest single image.
+		for i := 0; i < len(imgIndices)-1; i++ {
+			values[imgIndices[i]] = map[string]any{
+				"text": map[string]any{"text": imageOmittedPlaceholder},
+			}
+			curSize = measure()
+			if curSize <= limitBytes {
+				return nil
+			}
+		}
+	}
+
+	if len(imgIndices) > 0 {
+		return &APIError{
+			Status:    http.StatusRequestEntityTooLarge,
+			Code:      "payload_too_large",
+			Message:   fmt.Sprintf("latest image exceeds 4 MiB forwarding limit (%d > %d bytes)", curSize, limitBytes),
+			Retryable: false,
+		}
+	}
+	return &APIError{
+		Status:    http.StatusRequestEntityTooLarge,
+		Code:      "payload_too_large",
+		Message:   fmt.Sprintf("AddUserMessage payload exceeds 4 MiB forwarding limit (%d > %d bytes)", curSize, limitBytes),
+		Retryable: false,
+	}
+}
+
+func (s *Service) addUserMessageWithRetry(cred Credential, callbackID string, addReq map[string]any) (map[string]any, error) {
+	// Always use StartIfIdle (mode=3) so reused threads never steer into an unfinished turn.
+	addReq["mode"] = 3
+	if asString(addReq["clientUserMessageId"]) == "" {
+		addReq["clientUserMessageId"] = randUUID()
+	}
+	if err := trimAddUserMessageImages(addReq, maxAddUserMessageBytes); err != nil {
+		return nil, err
+	}
+
+	delays := s.addUserMessageRetryDelays()
+	var lastErr error
+	for attempt := 0; attempt <= len(delays); attempt++ {
+		if attempt > 0 && delays[attempt-1] > 0 {
+			time.Sleep(delays[attempt-1])
+		}
+		res, err := s.CallASBUnary(callbackID, RPCAddUserMessage, addReq, cred)
+		if err != nil {
+			if isThreadBusyError(err) {
+				return nil, &APIError{
+					Status:    http.StatusConflict,
+					Code:      "thread_busy",
+					Message:   err.Error(),
+					Retryable: true,
+				}
+			}
+			lastErr = err
+			if attempt < len(delays) && isTransientAddUserMessageError(err) {
+				continue
+			}
+			return nil, err
+		}
+
+		outcome := strings.ToUpper(strings.TrimSpace(asString(res["admissionOutcome"])))
+		if outcome != "" {
+			accepted := strings.HasSuffix(outcome, "ADMISSION_OUTCOME_STARTED") ||
+				strings.HasSuffix(outcome, "ADMISSION_OUTCOME_DUPLICATE") ||
+				outcome == "STARTED" || outcome == "DUPLICATE"
+			if !accepted {
+				return nil, &APIError{
+					Status:    http.StatusConflict,
+					Code:      "thread_busy",
+					Message:   fmt.Sprintf("ASB ThreadService/AddUserMessage rejected with admissionOutcome=%s", outcome),
+					Retryable: true,
+				}
+			}
+		}
+		return res, nil
+	}
+	return nil, lastErr
+}
+
 // ExecuteAeonTurn runs a full Codex Aeon turn (Prewarm/Resume -> Attach NDJSON -> AddUserMessage or RespondServerRequest),
 // invoking onEvent for every normalized event.
 func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent func(AeonEvent) error) error {
@@ -994,6 +1503,12 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 	}
 
 	requestedTier := NormalizeServiceTier(opts.ServiceTier, "")
+	fullReplayItems := func() []map[string]any {
+		if len(opts.FullInputItems) > 0 {
+			return opts.FullInputItems
+		}
+		return opts.InputItems
+	}
 
 	// Path 1: Resume parked turn with client dynamic tool results via RespondServerRequest.
 	if pending := s.sessions.matchPendingToolResults(cred.AccountID, opts.ToolResults); pending != nil {
@@ -1009,7 +1524,7 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 	}
 
 	// Helper to run Attach -> AddUserMessage -> NDJSON pump on an acquired thread.
-	runOnThread := func(threadID, appliedTier string, items []map[string]any, isConvReuse bool) (admitted bool, parked bool, err error) {
+	runOnThread := func(threadID, appliedTier string, items []map[string]any, isReusedThread bool) (admitted bool, parked bool, err error) {
 		attachBody := mustJSON(map[string]any{
 			"method":  RPCAttach,
 			"request": map[string]any{"threadId": threadID},
@@ -1029,22 +1544,30 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 				code = "transient_rate_limit"
 			}
 			return false, false, &APIError{
-				Status:    attachOpen.StatusCode,
-				Code:      code,
-				Message:   fmt.Sprintf("ASB ThreadService/Attach failed (HTTP %d): %s", attachOpen.StatusCode, truncateStr(errText, 300)),
-				Retryable: attachOpen.StatusCode == 429 || attachOpen.StatusCode >= 500,
+				Status:           attachOpen.StatusCode,
+				Code:             code,
+				Message:          fmt.Sprintf("ASB ThreadService/Attach failed (HTTP %d): %s", attachOpen.StatusCode, truncateStr(errText, 300)),
+				Retryable:        attachOpen.StatusCode == 429 || attachOpen.StatusCode >= 500,
+				CredentialScoped: attachOpen.StatusCode == 401 || attachOpen.StatusCode == 429,
 			}
 		}
 
 		addReq := map[string]any{
 			"threadId":            threadID,
 			"clientUserMessageId": randUUID(),
+			"mode":                3,
 			"model":               opts.Model,
 			"effort":              NormalizeEffort(opts.Effort, "medium"),
 			"input":               map[string]any{"values": items},
 		}
+		effectiveAppliedTier := appliedTier
 		if requestedTier != "" {
 			addReq["serviceTier"] = map[string]any{"string": requestedTier}
+			effectiveAppliedTier = requestedTier
+		} else if isReusedThread {
+			// Explicitly clear any previous turn's serviceTier via Proto3 NullableString null.
+			addReq["serviceTier"] = map[string]any{"null": map[string]any{}}
+			effectiveAppliedTier = ""
 		}
 		if opts.ReasoningSummary {
 			addReq["summary"] = map[string]any{"string": "REASONING_SUMMARY_STRING_AUTO"}
@@ -1056,7 +1579,7 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 			addReq["outputSchema"] = opts.OutputSchema
 		}
 
-		addRes, err := s.CallASBUnary(opts.CallbackID, RPCAddUserMessage, addReq, cred)
+		addRes, err := s.addUserMessageWithRetry(cred, opts.CallbackID, addReq)
 		if err != nil {
 			return false, false, err
 		}
@@ -1067,57 +1590,87 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 			Type:        "thread_ready",
 			ThreadID:    threadID,
 			TurnID:      turnID,
-			ServiceTier: appliedTier,
+			ServiceTier: effectiveAppliedTier,
 		}); err != nil {
 			s.interruptTurnBestEffort(cred, threadID, turnID)
 			return true, false, err
 		}
 
-		parked, err = s.pumpAttachNDJSON(cred, opts, attachOpen.StreamID, threadID, turnID, appliedTier, map[string]bool{}, onEvent)
+		parked, err = s.pumpAttachNDJSON(cred, opts, attachOpen.StreamID, threadID, turnID, effectiveAppliedTier, map[string]bool{}, onEvent)
 		return admitted, parked, err
 	}
 
 	// Path 2A: Stateless multi-turn thread reuse via conversationPrefixHash (sends only latest user turn).
+	fellBackFromDeadThread := false
 	if opts.PreviousResponseID == "" && opts.ConversationPrefixHash != "" && len(opts.LatestInputItems) > 0 {
 		if conv, ok := s.sessions.checkoutConversationThread(cred.AccountID, opts.ConversationPrefixHash); ok {
-			_, _ = s.CallASBUnary(opts.CallbackID, RPCResume, map[string]any{
+			_, resumeErr := s.CallASBUnary(opts.CallbackID, RPCResume, map[string]any{
 				"threadId":     conv.threadID,
 				"wait":         true,
 				"sharedAccess": false,
 			}, cred)
-			admitted, parked, err := runOnThread(conv.threadID, conv.appliedServiceTier, opts.LatestInputItems, true)
-			if err == nil {
-				s.sessions.releaseConversationThread(opts.ConversationPrefixHash, parked)
-				return nil
+			if resumeErr != nil && (isThreadAccessOrMissingError(resumeErr) || isThreadBusyError(resumeErr)) {
+				s.sessions.releaseConversationThread(opts.ConversationPrefixHash, true)
+				s.sessions.dropThread(conv.threadID)
+				fellBackFromDeadThread = true
+			} else {
+				admitted, parked, err := runOnThread(conv.threadID, conv.appliedServiceTier, opts.LatestInputItems, true)
+				if err == nil {
+					s.sessions.releaseConversationThread(opts.ConversationPrefixHash, parked)
+					return nil
+				}
+				s.sessions.releaseConversationThread(opts.ConversationPrefixHash, true)
+				if admitted {
+					return err
+				}
+				if !isThreadAccessOrMissingError(err) && !isThreadBusyError(err) {
+					return err
+				}
+				s.sessions.dropThread(conv.threadID)
+				fellBackFromDeadThread = true
 			}
-			s.sessions.releaseConversationThread(opts.ConversationPrefixHash, true)
-			if admitted {
-				return err
-			}
-			// Cached thread expired server-side before admission: fall through cleanly to fresh Prewarm with full history.
 		}
 	}
 
 	// Path 2B: Standard turn (chain via previousResponseId, standby pool, or fresh Prewarm).
 	var threadID string
 	appliedTier := requestedTier
+	reusedSource := ""
+	isReused := false
+	runItems := opts.InputItems
+	if fellBackFromDeadThread {
+		runItems = fullReplayItems()
+	}
+
 	if opts.PreviousResponseID != "" {
 		if ch, ok := s.sessions.getChain(opts.PreviousResponseID); ok {
-			threadID = ch.threadID
-			_, _ = s.CallASBUnary(opts.CallbackID, RPCResume, map[string]any{
-				"threadId":     threadID,
+			_, resumeErr := s.CallASBUnary(opts.CallbackID, RPCResume, map[string]any{
+				"threadId":     ch.threadID,
 				"wait":         true,
 				"sharedAccess": false,
 			}, cred)
+			if resumeErr != nil && (isThreadAccessOrMissingError(resumeErr) || isThreadBusyError(resumeErr)) {
+				s.sessions.deleteChain(opts.PreviousResponseID)
+				s.sessions.dropThread(ch.threadID)
+				fellBackFromDeadThread = true
+				runItems = fullReplayItems()
+			} else {
+				threadID = ch.threadID
+				reusedSource = "chain"
+				isReused = true
+			}
 		}
 	}
+
+	canStandby := opts.WarmPool && isStandbyEligibleBase(opts.BaseInstructions) && len(opts.DynamicTools) == 0
 	if threadID == "" {
-		canStandby := opts.WarmPool && isStandbyEligibleBase(opts.BaseInstructions) && len(opts.DynamicTools) == 0
 		key := standbyKey(cred.AccountID, opts.Model, opts.BaseInstructions, opts.DeveloperInstructions, requestedTier)
-		if canStandby {
+		if canStandby && !fellBackFromDeadThread {
 			if picked, ok := s.sessions.popStandby(key); ok {
 				threadID = picked.threadID
 				appliedTier = picked.appliedServiceTier
+				reusedSource = "standby"
+				isReused = true
 				s.replenishStandbyAsync(cred, opts)
 			}
 		}
@@ -1128,13 +1681,31 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 			}
 			threadID = tid
 			appliedTier = tier
+			isReused = false
 			if canStandby {
 				s.replenishStandbyAsync(cred, opts)
 			}
 		}
 	}
 
-	_, _, err := runOnThread(threadID, appliedTier, opts.InputItems, false)
+	admitted, _, err := runOnThread(threadID, appliedTier, runItems, isReused)
+	if err != nil && isReused && !admitted && (isThreadAccessOrMissingError(err) || isThreadBusyError(err)) {
+		if reusedSource == "chain" && opts.PreviousResponseID != "" {
+			s.sessions.deleteChain(opts.PreviousResponseID)
+		}
+		s.sessions.dropThread(threadID)
+
+		// Transparent single fallback to a fresh Prewarm + full history replay.
+		freshTID, freshTier, prewarmErr := s.prewarmAeonChild(cred, opts)
+		if prewarmErr != nil {
+			return prewarmErr
+		}
+		if canStandby {
+			s.replenishStandbyAsync(cred, opts)
+		}
+		_, _, err = runOnThread(freshTID, freshTier, fullReplayItems(), false)
+		return err
+	}
 	return err
 }
 
@@ -1220,6 +1791,54 @@ func (s *Service) runResumedToolTurn(cred Credential, opts AeonExecOptions, pend
 	return true, err
 }
 
+func extractGeneratedImage(ig map[string]any) *AeonGeneratedImage {
+	if ig == nil {
+		return nil
+	}
+	rawResult := firstNonEmpty(
+		asString(ig["result"]),
+		asString(ig["resultBase64"]),
+		asString(ig["b64_json"]),
+		asString(ig["data"]),
+	)
+	if rawResult == "" {
+		return nil
+	}
+	mediaType := firstNonEmpty(asString(ig["mediaType"]), asString(ig["media_type"]), asString(ig["mimeType"]))
+	if strings.HasPrefix(rawResult, "data:") {
+		if comma := strings.IndexByte(rawResult, ','); comma > 0 {
+			meta := rawResult[len("data:"):comma]
+			if semi := strings.IndexByte(meta, ';'); semi > 0 {
+				meta = meta[:semi]
+			}
+			if mediaType == "" && strings.TrimSpace(meta) != "" {
+				mediaType = strings.TrimSpace(meta)
+			}
+			rawResult = strings.TrimSpace(rawResult[comma+1:])
+		}
+	}
+	if mediaType == "" {
+		switch {
+		case strings.HasPrefix(rawResult, "/9j/"):
+			mediaType = "image/jpeg"
+		case strings.HasPrefix(rawResult, "R0lGOD"):
+			mediaType = "image/gif"
+		case strings.HasPrefix(rawResult, "UklGR"):
+			mediaType = "image/webp"
+		default:
+			mediaType = "image/png"
+		}
+	}
+	id := firstNonEmpty(asString(ig["id"]), "ig_"+randHex(8))
+	revised := firstNonEmpty(asString(ig["revisedPrompt"]), asString(ig["revised_prompt"]))
+	return &AeonGeneratedImage{
+		ID:            id,
+		ResultBase64:  rawResult,
+		MediaType:     mediaType,
+		RevisedPrompt: revised,
+	}
+}
+
 func extractAgentMessagePhase(am map[string]any) string {
 	if am == nil {
 		return ""
@@ -1250,11 +1869,16 @@ func (s *Service) pumpAttachNDJSON(
 	onEvent func(AeonEvent) error,
 ) (parkedForTools bool, err error) {
 	turnID := initialTurnID
+	reroutedFrom := ""
 	reroutedModel := ""
+	reroutedReason := ""
 	var latestUsage *AeonUsage
 	var collectedToolCalls []AeonToolCall
 	seenNewReqIDs := map[string]bool{}
 	completed := false
+	hasVisibleOutput := false
+	reattached := false
+	consecutiveWillRetryErrors := 0
 	suppressCommentary := len(opts.DynamicTools) == 0
 	itemPhases := map[string]string{}
 	emittedFinalText := false
@@ -1264,9 +1888,17 @@ func (s *Service) pumpAttachNDJSON(
 	var buf bytes.Buffer
 	const maxLineBytes = 4 * 1024 * 1024
 
-	// When tool calls arrive, give parallel tool calls a settle window (650ms, reset per tool call) then close Attach.
+	// Track active streamID so settle timer and cleanup always target the latest Attach stream.
 	var settleTimer *time.Timer
 	var settleMu sync.Mutex
+	curStreamID := streamID
+	var extraStreams []string
+	defer func() {
+		for _, sid := range extraStreams {
+			s.hostHTTPStreamClose(sid)
+		}
+	}()
+
 	parked := false
 	schedulePark := func() {
 		settleMu.Lock()
@@ -1275,8 +1907,9 @@ func (s *Service) pumpAttachNDJSON(
 		if settleTimer != nil {
 			settleTimer.Stop()
 		}
+		targetSID := curStreamID
 		settleTimer = time.AfterFunc(650*time.Millisecond, func() {
-			s.hostHTTPStreamClose(streamID)
+			s.hostHTTPStreamClose(targetSID)
 		})
 	}
 	clearSettle := func() {
@@ -1299,8 +1932,9 @@ func (s *Service) pumpAttachNDJSON(
 			return false, nil
 		}
 		if errObj := asMap(env["error"]); errObj != nil {
-			msg := firstNonEmpty(asString(errObj["message"]), "ASB stream error")
-			return true, fail(502, "upstream_error", msg)
+			apiErr, _ := classifyCodexError(errObj, "ASB stream error", "")
+			s.interruptTurnBestEffort(cred, threadID, turnID)
+			return true, apiErr
 		}
 
 		res := asMap(env["result"])
@@ -1346,6 +1980,8 @@ func (s *Service) pumpAttachNDJSON(
 					ItemID:        itemPrefix + randHex(8),
 				}
 				collectedToolCalls = append(collectedToolCalls, tcEv)
+				hasVisibleOutput = true
+				consecutiveWillRetryErrors = 0
 				if err := onEvent(AeonEvent{Type: "tool_call", ToolCall: &tcEv}); err != nil {
 					return true, err
 				}
@@ -1379,10 +2015,17 @@ func (s *Service) pumpAttachNDJSON(
 		}
 
 		if ep := asMap(asMap(notif["error"])["params"]); ep != nil {
-			msg := firstNonEmpty(asString(asMap(ep["error"])["message"]), asString(ep["message"]), "Cloud turn error")
+			errObj := asMap(ep["error"])
+			apiErr, classified := classifyCodexError(errObj, asString(ep["message"]), asString(ep["additionalDetails"]))
 			willRetry, _ := ep["willRetry"].(bool)
-			if !willRetry {
-				return true, fail(502, "upstream_error", msg)
+			if classified || !willRetry {
+				s.interruptTurnBestEffort(cred, threadID, turnID)
+				return true, apiErr
+			}
+			consecutiveWillRetryErrors++
+			if consecutiveWillRetryErrors >= 2 {
+				s.interruptTurnBestEffort(cred, threadID, turnID)
+				return true, apiErr
 			}
 			return false, nil
 		}
@@ -1399,8 +2042,26 @@ func (s *Service) pumpAttachNDJSON(
 			if pTurn := asString(p["turnId"]); turnID != "" && pTurn != "" && pTurn != turnID {
 				return false, nil
 			}
-			if toM := asString(p["toModel"]); toM != "" {
+			fromM := firstNonEmpty(asString(p["fromModel"]), opts.Model)
+			toM := asString(p["toModel"])
+			reason := asString(p["reason"])
+			if toM != "" {
+				reroutedFrom = fromM
 				reroutedModel = toM
+				reroutedReason = reason
+				log.Printf("[codex-aeon] modelRerouted cred=%s thread=%s turn=%s %s -> %s reason=%q", cred.ID, threadID, turnID, fromM, toM, reason)
+				if err := onEvent(AeonEvent{
+					Type:           "model_rerouted",
+					ThreadID:       threadID,
+					TurnID:         turnID,
+					EffectiveModel: toM,
+					ReroutedFrom:   fromM,
+					ReroutedTo:     toM,
+					ReroutedReason: reason,
+				}); err != nil {
+					s.interruptTurnBestEffort(cred, threadID, turnID)
+					return true, err
+				}
 			}
 			return false, nil
 		}
@@ -1410,6 +2071,8 @@ func (s *Service) pumpAttachNDJSON(
 				return false, nil
 			}
 			if int(asFloat(p["summaryIndex"])) > 0 {
+				hasVisibleOutput = true
+				consecutiveWillRetryErrors = 0
 				if err := onEvent(AeonEvent{Type: "reasoning_delta", Delta: "\n\n"}); err != nil {
 					s.interruptTurnBestEffort(cred, threadID, turnID)
 					return true, err
@@ -1423,6 +2086,8 @@ func (s *Service) pumpAttachNDJSON(
 				return false, nil
 			}
 			if d, ok := p["delta"].(string); ok && d != "" {
+				hasVisibleOutput = true
+				consecutiveWillRetryErrors = 0
 				if err := onEvent(AeonEvent{Type: "reasoning_delta", Delta: d}); err != nil {
 					s.interruptTurnBestEffort(cred, threadID, turnID)
 					return true, err
@@ -1436,6 +2101,8 @@ func (s *Service) pumpAttachNDJSON(
 				return false, nil
 			}
 			if d, ok := p["delta"].(string); ok && d != "" {
+				hasVisibleOutput = true
+				consecutiveWillRetryErrors = 0
 				if err := onEvent(AeonEvent{Type: "reasoning_delta", Delta: d}); err != nil {
 					s.interruptTurnBestEffort(cred, threadID, turnID)
 					return true, err
@@ -1468,6 +2135,8 @@ func (s *Service) pumpAttachNDJSON(
 			}
 			if d, ok := p["delta"].(string); ok && d != "" {
 				emittedFinalText = true
+				hasVisibleOutput = true
+				consecutiveWillRetryErrors = 0
 				if err := onEvent(AeonEvent{Type: "text_delta", ItemID: itemID, Delta: d}); err != nil {
 					s.interruptTurnBestEffort(cred, threadID, turnID)
 					return true, err
@@ -1480,7 +2149,8 @@ func (s *Service) pumpAttachNDJSON(
 			if pTurn := asString(p["turnId"]); turnID != "" && pTurn != "" && pTurn != turnID {
 				return false, nil
 			}
-			if am := asMap(asMap(p["item"])["agentMessage"]); am != nil {
+			itemObj := asMap(p["item"])
+			if am := asMap(itemObj["agentMessage"]); am != nil {
 				itemID := asString(am["id"])
 				phase := extractAgentMessagePhase(am)
 				if phase != "" && itemID != "" {
@@ -1495,7 +2165,28 @@ func (s *Service) pumpAttachNDJSON(
 						return false, nil
 					}
 					emittedFinalText = true
+					hasVisibleOutput = true
+					consecutiveWillRetryErrors = 0
 					if err := onEvent(AeonEvent{Type: "agent_message_completed", ItemID: itemID, Text: txt}); err != nil {
+						return true, err
+					}
+				}
+			}
+			if ig := asMap(itemObj["imageGeneration"]); ig != nil {
+				if img := extractGeneratedImage(ig); img != nil {
+					hasVisibleOutput = true
+					consecutiveWillRetryErrors = 0
+					if err := onEvent(AeonEvent{Type: "image_generated", ItemID: img.ID, Image: img}); err != nil {
+						s.interruptTurnBestEffort(cred, threadID, turnID)
+						return true, err
+					}
+				}
+			} else if ig := asMap(itemObj["image_generation"]); ig != nil {
+				if img := extractGeneratedImage(ig); img != nil {
+					hasVisibleOutput = true
+					consecutiveWillRetryErrors = 0
+					if err := onEvent(AeonEvent{Type: "image_generated", ItemID: img.ID, Image: img}); err != nil {
+						s.interruptTurnBestEffort(cred, threadID, turnID)
 						return true, err
 					}
 				}
@@ -1549,19 +2240,31 @@ func (s *Service) pumpAttachNDJSON(
 			}
 			if suppressCommentary && !emittedFinalText && len(collectedToolCalls) == 0 && lastCommentaryText != "" {
 				emittedFinalText = true
+				hasVisibleOutput = true
 				if err := onEvent(AeonEvent{Type: "agent_message_completed", ItemID: lastCommentaryItemID, Text: lastCommentaryText}); err != nil {
 					return true, err
 				}
 			}
-			turnErr := asString(asMap(turnObj["error"])["message"])
+			var turnErrStr string
+			var turnAPIErr *APIError
+			if errObj := asMap(turnObj["error"]); errObj != nil {
+				if msg := firstNonEmpty(asString(errObj["message"]), extractCodexErrorInfo(errObj)); msg != "" {
+					turnAPIErr, _ = classifyCodexError(errObj, msg, "")
+					turnErrStr = turnAPIErr.Message
+				}
+			}
 			if err := onEvent(AeonEvent{
 				Type:           "turn_completed",
 				ThreadID:       threadID,
 				TurnID:         firstNonEmpty(tid, turnID),
 				StopReason:     stopReason,
-				Error:          turnErr,
+				Error:          turnErrStr,
+				TurnError:      turnAPIErr,
 				Usage:          latestUsage,
 				EffectiveModel: effModel,
+				ReroutedFrom:   reroutedFrom,
+				ReroutedTo:     reroutedModel,
+				ReroutedReason: reroutedReason,
 				ServiceTier:    appliedTier,
 			}); err != nil {
 				return true, err
@@ -1572,28 +2275,61 @@ func (s *Service) pumpAttachNDJSON(
 		return false, nil
 	}
 
+	idleTimeout := s.attachIdleTimeoutDuration()
+	var lastStreamErr string
+
 	for {
-		chunk, readErr := s.hostHTTPStreamRead(streamID)
-		if len(chunk.Payload) > 0 {
-			buf.Write(chunk.Payload)
-			if buf.Len() > maxLineBytes {
-				return false, fail(502, "upstream_error", "ASB NDJSON line exceeded limit")
+		lastStreamErr = ""
+		for {
+			chunk, readErr := s.readStreamWithIdleTimeout(curStreamID, idleTimeout)
+			if len(chunk.Payload) > 0 {
+				buf.Write(chunk.Payload)
+				if buf.Len() > maxLineBytes {
+					s.interruptTurnBestEffort(cred, threadID, turnID)
+					return false, fail(502, "upstream_error", "ASB NDJSON line exceeded limit")
+				}
+				for {
+					b := buf.Bytes()
+					nl := bytes.IndexByte(b, '\n')
+					if nl < 0 {
+						break
+					}
+					line := append([]byte(nil), b[:nl]...)
+					buf.Next(nl + 1)
+					done, perr := processLine(line)
+					if perr != nil {
+						return false, perr
+					}
+					if done {
+						return false, nil
+					}
+				}
 			}
-			for {
-				b := buf.Bytes()
-				nl := bytes.IndexByte(b, '\n')
-				if nl < 0 {
+
+			settleMu.Lock()
+			isParked := parked
+			settleMu.Unlock()
+
+			if readErr != nil || chunk.Error != "" {
+				if isParked && len(collectedToolCalls) > 0 && !completed {
 					break
 				}
-				line := append([]byte(nil), b[:nl]...)
-				buf.Next(nl + 1)
-				done, perr := processLine(line)
-				if perr != nil {
-					return false, perr
+				if readErr != nil {
+					lastStreamErr = readErr.Error()
+				} else {
+					lastStreamErr = chunk.Error
 				}
-				if done {
-					return false, nil
+				break
+			}
+			if chunk.Done {
+				if tail := bytes.TrimSpace(buf.Bytes()); len(tail) > 0 {
+					if done, perr := processLine(tail); perr != nil {
+						return false, perr
+					} else if done {
+						return false, nil
+					}
 				}
+				break
 			}
 		}
 
@@ -1601,66 +2337,82 @@ func (s *Service) pumpAttachNDJSON(
 		isParked := parked
 		settleMu.Unlock()
 
-		if readErr != nil || chunk.Error != "" {
-			if isParked && len(collectedToolCalls) > 0 && !completed {
-				break
+		if isParked && len(collectedToolCalls) > 0 && !completed {
+			effModel := opts.Model
+			if reroutedModel != "" {
+				effModel = reroutedModel
 			}
-			if readErr != nil {
-				return false, fail(502, "stream_truncated", "ASB stream read error: "+readErr.Error())
+			s.sessions.registerPendingToolCalls(cred.AccountID, cred.ID, threadID, turnID, effModel, appliedTier, collectedToolCalls, answeredReqIDs, opts.ToolRegistry)
+			if err := onEvent(AeonEvent{
+				Type:           "turn_completed",
+				ThreadID:       threadID,
+				TurnID:         turnID,
+				StopReason:     "tool_calls",
+				Usage:          latestUsage,
+				EffectiveModel: effModel,
+				ReroutedFrom:   reroutedFrom,
+				ReroutedTo:     reroutedModel,
+				ReroutedReason: reroutedReason,
+				ServiceTier:    appliedTier,
+			}); err != nil {
+				return true, err
 			}
-			return false, fail(502, "stream_truncated", "ASB stream error: "+chunk.Error)
+			return true, nil
 		}
-		if chunk.Done {
-			if tail := bytes.TrimSpace(buf.Bytes()); len(tail) > 0 {
-				if done, perr := processLine(tail); perr != nil {
-					return false, perr
-				} else if done {
-					return false, nil
+
+		if completed {
+			return false, nil
+		}
+
+		// Stream ended before turnCompleted without parked tool calls:
+		// If no visible content has been emitted yet, allow a single Attach reconnect on the same threadId + turnId.
+		if !hasVisibleOutput && !reattached && threadID != "" && turnID != "" {
+			reattached = true
+			buf.Reset()
+			attachBody := mustJSON(map[string]any{
+				"method":  RPCAttach,
+				"request": map[string]any{"threadId": threadID},
+			})
+			reopen, rerr := s.hostHTTPDoStreamWithProxy(opts.CallbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/x-ndjson"), attachBody, cred.ProxyURL)
+			if rerr == nil && reopen.StatusCode >= 200 && reopen.StatusCode < 300 {
+				extraStreams = append(extraStreams, reopen.StreamID)
+				settleMu.Lock()
+				curStreamID = reopen.StreamID
+				settleMu.Unlock()
+				continue
+			}
+			if rerr == nil && reopen.StreamID != "" {
+				errText := s.readSmallStreamError(reopen.StreamID)
+				s.hostHTTPStreamClose(reopen.StreamID)
+				if reopen.StatusCode == http.StatusUnauthorized {
+					s.interruptTurnBestEffort(cred, threadID, turnID)
+					return false, &APIError{
+						Status:           http.StatusUnauthorized,
+						Code:             "auth_expired",
+						Message:          fmt.Sprintf("ASB ThreadService/Attach reconnect failed (HTTP 401): %s", truncateStr(errText, 240)),
+						CredentialScoped: true,
+					}
 				}
+				lastStreamErr = fmt.Sprintf("reconnect HTTP %d: %s", reopen.StatusCode, truncateStr(errText, 200))
+			} else if rerr != nil {
+				lastStreamErr = "reconnect failed: " + rerr.Error()
 			}
-			break
+		}
+
+		// Truncated stream (partial output emitted or reconnect failed/still incomplete):
+		// clean up cloud turn best-effort and return 502 stream_lost; never fabricate StopReason="stop".
+		s.interruptTurnBestEffort(cred, threadID, turnID)
+		msg := "ASB Attach stream closed before turnCompleted"
+		if lastStreamErr != "" {
+			msg += ": " + lastStreamErr
+		}
+		return false, &APIError{
+			Status:    http.StatusBadGateway,
+			Code:      "stream_lost",
+			Message:   msg,
+			Retryable: !hasVisibleOutput,
 		}
 	}
-
-	effModel := opts.Model
-	if reroutedModel != "" {
-		effModel = reroutedModel
-	}
-
-	settleMu.Lock()
-	isParked := parked
-	settleMu.Unlock()
-
-	if isParked && len(collectedToolCalls) > 0 && !completed {
-		s.sessions.registerPendingToolCalls(cred.AccountID, cred.ID, threadID, turnID, effModel, appliedTier, collectedToolCalls, answeredReqIDs, opts.ToolRegistry)
-		if err := onEvent(AeonEvent{
-			Type:           "turn_completed",
-			ThreadID:       threadID,
-			TurnID:         turnID,
-			StopReason:     "tool_calls",
-			Usage:          latestUsage,
-			EffectiveModel: effModel,
-			ServiceTier:    appliedTier,
-		}); err != nil {
-			return true, err
-		}
-		return true, nil
-	}
-
-	if !completed {
-		if err := onEvent(AeonEvent{
-			Type:           "turn_completed",
-			ThreadID:       threadID,
-			TurnID:         turnID,
-			StopReason:     "stop",
-			Usage:          latestUsage,
-			EffectiveModel: effModel,
-			ServiceTier:    appliedTier,
-		}); err != nil {
-			return false, err
-		}
-	}
-	return false, nil
 }
 
 func (s *Service) readSmallStreamError(streamID string) string {

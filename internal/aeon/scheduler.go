@@ -4,9 +4,11 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -43,13 +45,30 @@ func NormalizeSchedulingStrategy(raw string) string {
 }
 
 type accountScheduler struct {
-	mu       sync.Mutex
-	rrCursor uint64
-	counts   map[string]int64
+	mu        sync.Mutex
+	rrCursor  uint64
+	counts    map[string]int64
+	cooldowns map[string]time.Time
+	consec503 map[string]int
+	inflight  map[string]int
+	nowFunc   func() time.Time
 }
 
 func newAccountScheduler() *accountScheduler {
-	return &accountScheduler{counts: map[string]int64{}}
+	return &accountScheduler{
+		counts:    map[string]int64{},
+		cooldowns: map[string]time.Time{},
+		consec503: map[string]int{},
+		inflight:  map[string]int{},
+		nowFunc:   time.Now,
+	}
+}
+
+func (a *accountScheduler) now() time.Time {
+	if a.nowFunc != nil {
+		return a.nowFunc()
+	}
+	return time.Now()
 }
 
 type schedCandidate struct {
@@ -63,7 +82,121 @@ func (a *accountScheduler) countOf(id string) int64 {
 	return a.counts[id]
 }
 
+func (a *accountScheduler) inflightOf(id string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inflight[id]
+}
+
+func (a *accountScheduler) acquireInflight(id string) {
+	if id == "" {
+		return
+	}
+	a.mu.Lock()
+	a.inflight[id]++
+	a.mu.Unlock()
+}
+
+func (a *accountScheduler) releaseInflight(id string) {
+	if id == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.inflight[id] > 1 {
+		a.inflight[id]--
+	} else {
+		delete(a.inflight, id)
+	}
+	a.mu.Unlock()
+}
+
+func (a *accountScheduler) cooldownUntil(id string) int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	exp, ok := a.cooldowns[id]
+	if !ok {
+		return 0
+	}
+	if !exp.After(a.now()) {
+		delete(a.cooldowns, id)
+		return 0
+	}
+	return exp.UnixMilli()
+}
+
+func (a *accountScheduler) cooldownRemainingSec(id string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	exp, ok := a.cooldowns[id]
+	if !ok {
+		return 0
+	}
+	rem := exp.Sub(a.now())
+	if rem <= 0 {
+		delete(a.cooldowns, id)
+		return 0
+	}
+	sec := int((rem + time.Second - 1) / time.Second)
+	if sec < 1 {
+		sec = 1
+	}
+	return sec
+}
+
+func (a *accountScheduler) setCooldown(id string, duration time.Duration) {
+	if id == "" || duration <= 0 {
+		return
+	}
+	a.mu.Lock()
+	a.cooldowns[id] = a.now().Add(duration)
+	a.mu.Unlock()
+}
+
+func (a *accountScheduler) recordSuccess(id string) {
+	if id == "" {
+		return
+	}
+	a.mu.Lock()
+	delete(a.consec503, id)
+	if exp, ok := a.cooldowns[id]; ok && !exp.After(a.now()) {
+		delete(a.cooldowns, id)
+	}
+	a.mu.Unlock()
+}
+
+// recordError applies temporary cooldown on 429 (USAGE_LIMIT/rate limit) or consecutive 503 errors.
+func (a *accountScheduler) recordError(id string, err error, cooldownSec int) {
+	if id == "" || err == nil {
+		return
+	}
+	apiErr, ok := err.(*APIError)
+	if !ok || apiErr == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch apiErr.Status {
+	case http.StatusTooManyRequests:
+		delete(a.consec503, id)
+		if cooldownSec > 0 {
+			a.cooldowns[id] = a.now().Add(time.Duration(cooldownSec) * time.Second)
+		}
+	case http.StatusServiceUnavailable:
+		a.consec503[id]++
+		if a.consec503[id] >= 2 && cooldownSec > 0 {
+			a.cooldowns[id] = a.now().Add(time.Duration(cooldownSec) * time.Second)
+			delete(a.consec503, id)
+		}
+	default:
+		delete(a.consec503, id)
+	}
+}
+
 func (a *accountScheduler) pick(candidates []schedCandidate, strategy, pinnedID string) (string, bool) {
+	return a.pickWithOptions(candidates, strategy, pinnedID, 0)
+}
+
+func (a *accountScheduler) pickWithOptions(candidates []schedCandidate, strategy, pinnedID string, maxInflight int) (string, bool) {
 	if len(candidates) == 0 {
 		return "", false
 	}
@@ -80,10 +213,37 @@ func (a *accountScheduler) pick(candidates []schedCandidate, strategy, pinnedID 
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := a.now()
 
-	// Pinned strategy checks across all tiers for the pinned credential first.
-	if strategy == StrategyPinned && pinnedID != "" {
+	// Filter out cooled-down candidates; if all are in cooldown, degrade to those expiring soonest.
+	active := make([]schedCandidate, 0, len(sorted))
+	for _, c := range sorted {
+		if exp, ok := a.cooldowns[c.ID]; ok {
+			if exp.After(now) {
+				continue
+			}
+			delete(a.cooldowns, c.ID)
+		}
+		active = append(active, c)
+	}
+	if len(active) == 0 {
+		var earliest time.Time
 		for _, c := range sorted {
+			exp := a.cooldowns[c.ID]
+			if earliest.IsZero() || exp.Before(earliest) {
+				earliest = exp
+			}
+		}
+		for _, c := range sorted {
+			if !a.cooldowns[c.ID].After(earliest) {
+				active = append(active, c)
+			}
+		}
+	}
+
+	// Pinned strategy checks across all active tiers for the pinned credential first.
+	if strategy == StrategyPinned && pinnedID != "" {
+		for _, c := range active {
 			if c.ID == pinnedID {
 				a.counts[c.ID]++
 				return c.ID, true
@@ -93,11 +253,43 @@ func (a *accountScheduler) pick(candidates []schedCandidate, strategy, pinnedID 
 	}
 
 	// Restrict selection to the highest available priority tier.
-	topPriority := sorted[0].Priority
-	tier := make([]schedCandidate, 0, len(sorted))
-	for _, c := range sorted {
+	topPriority := active[0].Priority
+	tier := make([]schedCandidate, 0, len(active))
+	for _, c := range active {
 		if c.Priority == topPriority {
 			tier = append(tier, c)
+		}
+	}
+
+	// Soft per-account concurrency ceiling: prefer accounts below maxInflight when configured.
+	if maxInflight > 0 {
+		underCap := make([]schedCandidate, 0, len(tier))
+		for _, c := range tier {
+			if a.inflight[c.ID] < maxInflight {
+				underCap = append(underCap, c)
+			}
+		}
+		if len(underCap) > 0 {
+			tier = underCap
+		}
+	}
+
+	// Under concurrent load, prefer least-busy accounts in round-robin / least-used strategies.
+	if (strategy == StrategyRoundRobin || strategy == StrategyLeastUsed) && len(tier) > 1 {
+		minInflight := a.inflight[tier[0].ID]
+		for _, c := range tier[1:] {
+			if inf := a.inflight[c.ID]; inf < minInflight {
+				minInflight = inf
+			}
+		}
+		leastBusy := make([]schedCandidate, 0, len(tier))
+		for _, c := range tier {
+			if a.inflight[c.ID] == minInflight {
+				leastBusy = append(leastBusy, c)
+			}
+		}
+		if len(leastBusy) > 0 {
+			tier = leastBusy
 		}
 	}
 
@@ -169,7 +361,7 @@ func (s *Service) handleSchedulerPick(raw json.RawMessage) (any, error) {
 	}
 
 	cfg := s.getConfig()
-	chosen, ok := s.scheduler.pick(ours, cfg.SchedulingStrategy, cfg.PinnedCredentialID)
+	chosen, ok := s.scheduler.pickWithOptions(ours, cfg.SchedulingStrategy, cfg.PinnedCredentialID, cfg.MaxInflightPerAccount)
 	if !ok {
 		return map[string]any{"handled": false}, nil
 	}
@@ -223,7 +415,7 @@ func (s *Service) pickCredentialForTest(requestedID, callbackID string) (Credent
 	}
 
 	cfg := s.getConfig()
-	chosenID, ok := s.scheduler.pick(candidates, cfg.SchedulingStrategy, cfg.PinnedCredentialID)
+	chosenID, ok := s.scheduler.pickWithOptions(candidates, cfg.SchedulingStrategy, cfg.PinnedCredentialID, cfg.MaxInflightPerAccount)
 	if !ok {
 		return Credential{}, fail(400, "auth_unavailable", "未能选择可用凭据")
 	}

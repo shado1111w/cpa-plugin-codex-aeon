@@ -39,12 +39,15 @@ func (s *Service) handleManagementRegister(raw json.RawMessage) (any, error) {
 		{"Method": "DELETE", "Path": managementAPIBase + "/credentials"},
 		{"Method": "POST", "Path": managementAPIBase + "/credentials/import-cpa-codex"},
 		{"Method": "POST", "Path": managementAPIBase + "/credentials/refresh"},
+		{"Method": "POST", "Path": managementAPIBase + "/credentials/rate-limits"},
 		{"Method": "POST", "Path": managementAPIBase + "/oauth/start"},
 		{"Method": "POST", "Path": managementAPIBase + "/oauth/exchange"},
 		{"Method": "GET", "Path": managementAPIBase + "/models"},
 		{"Method": "PUT", "Path": managementAPIBase + "/models"},
 		{"Method": "POST", "Path": managementAPIBase + "/models/sync"},
 		{"Method": "POST", "Path": managementAPIBase + "/models/test"},
+		{"Method": "GET", "Path": managementAPIBase + "/errors"},
+		{"Method": "DELETE", "Path": managementAPIBase + "/errors"},
 	}
 	resources := []map[string]string{
 		{
@@ -122,8 +125,10 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 			"expose_speed_models":  cfg.SpeedModelsEnabled(),
 			"default_effort":       cfg.DefaultEffort,
 			"default_service_tier": cfg.DefaultServiceTier,
-			"scheduling_strategy":  cfg.SchedulingStrategy,
-			"pinned_credential_id": cfg.PinnedCredentialID,
+			"scheduling_strategy":      cfg.SchedulingStrategy,
+			"pinned_credential_id":     cfg.PinnedCredentialID,
+			"cooldown_seconds":         cfg.EffectiveCooldownSeconds(),
+			"max_inflight_per_account": cfg.MaxInflightPerAccount,
 		})
 
 	case "GET /config":
@@ -131,15 +136,17 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 
 	case "PUT /config":
 		var patch struct {
-			DefaultEffort      *string `json:"default_effort"`
-			DefaultServiceTier *string `json:"default_service_tier"`
-			SchedulingStrategy *string `json:"scheduling_strategy"`
-			PinnedCredentialID *string `json:"pinned_credential_id"`
-			ExposeSpeedModels  *bool   `json:"expose_speed_models"`
-			DirectUTLS         *bool   `json:"direct_utls"`
-			ReasoningSummary   *bool   `json:"reasoning_summary"`
-			WarmPool           *bool   `json:"warm_pool"`
-			TimeoutSeconds     *int    `json:"timeout_seconds"`
+			DefaultEffort         *string `json:"default_effort"`
+			DefaultServiceTier    *string `json:"default_service_tier"`
+			SchedulingStrategy    *string `json:"scheduling_strategy"`
+			PinnedCredentialID    *string `json:"pinned_credential_id"`
+			CooldownSeconds       *int    `json:"cooldown_seconds"`
+			MaxInflightPerAccount *int    `json:"max_inflight_per_account"`
+			ExposeSpeedModels     *bool   `json:"expose_speed_models"`
+			DirectUTLS            *bool   `json:"direct_utls"`
+			ReasoningSummary      *bool   `json:"reasoning_summary"`
+			WarmPool              *bool   `json:"warm_pool"`
+			TimeoutSeconds        *int    `json:"timeout_seconds"`
 		}
 		if err := json.Unmarshal(r.Body, &patch); err != nil {
 			return mgmtJSON(400, map[string]any{"error": "invalid config JSON"})
@@ -156,6 +163,20 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 		}
 		if patch.PinnedCredentialID != nil {
 			cfg.PinnedCredentialID = strings.TrimSpace(*patch.PinnedCredentialID)
+		}
+		if patch.CooldownSeconds != nil {
+			v := *patch.CooldownSeconds
+			if v < 0 {
+				v = 0
+			}
+			cfg.CooldownSeconds = intPtr(v)
+		}
+		if patch.MaxInflightPerAccount != nil {
+			v := *patch.MaxInflightPerAccount
+			if v < 0 {
+				v = 0
+			}
+			cfg.MaxInflightPerAccount = v
 		}
 		if patch.ExposeSpeedModels != nil {
 			cfg.ExposeSpeedModels = boolPtr(*patch.ExposeSpeedModels)
@@ -201,6 +222,9 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 	case "POST /credentials/refresh":
 		return s.mgmtRefreshCredential(r)
 
+	case "POST /credentials/rate-limits":
+		return s.mgmtReadRateLimits(r)
+
 	case "POST /oauth/start":
 		return s.mgmtOAuthStart()
 
@@ -244,6 +268,21 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 	case "POST /models/test":
 		return s.mgmtTestModel(r)
 
+	case "GET /errors":
+		items := s.errorLogs.listNewestFirst()
+		return mgmtJSON(200, map[string]any{
+			"items":    items,
+			"count":    len(items),
+			"capacity": maxErrorLogEntries,
+		})
+
+	case "DELETE /errors":
+		s.errorLogs.clear()
+		return mgmtJSON(200, map[string]any{
+			"cleared": true,
+			"items":   []UpstreamErrorLog{},
+		})
+
 	default:
 		return mgmtJSON(404, map[string]any{"error": "not found"})
 	}
@@ -252,23 +291,36 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 func (s *Service) sanitizedCredentials() []map[string]any {
 	creds := s.listCredentialsSorted()
 	out := make([]map[string]any, 0, len(creds))
+	s.rateLimitsMu.RLock()
+	rlSnap := make(map[string]*AccountRateLimits, len(s.rateLimits))
+	for k, v := range s.rateLimits {
+		rlSnap[k] = v
+	}
+	s.rateLimitsMu.RUnlock()
 	for _, c := range creds {
-		out = append(out, map[string]any{
-			"id":          c.ID,
-			"label":       c.Label,
-			"email":       c.Email,
-			"plan":        c.Plan,
-			"account_id":  c.AccountID,
-			"source":      firstNonEmpty(c.Source, "manual"),
-			"has_at":      c.AccessToken != "",
-			"has_rt":      c.RefreshToken != "",
-			"has_st":      c.SessionToken != "",
-			"expires_at":  c.ExpiresAt,
-			"enabled":     !c.Disabled,
-			"priority":    c.Priority,
-			"usage_count": s.scheduler.countOf(c.ID),
-			"proxy_url":   c.ProxyURL,
-		})
+		item := map[string]any{
+			"id":                    c.ID,
+			"label":                 c.Label,
+			"email":                 c.Email,
+			"plan":                  c.Plan,
+			"account_id":            resolveUpstreamAccountID(c),
+			"source":                firstNonEmpty(c.Source, "manual"),
+			"has_at":                c.AccessToken != "",
+			"has_rt":                c.RefreshToken != "",
+			"has_st":                c.SessionToken != "",
+			"expires_at":            c.ExpiresAt,
+			"enabled":               !c.Disabled,
+			"priority":              c.Priority,
+			"usage_count":           s.scheduler.countOf(c.ID),
+			"inflight":              s.scheduler.inflightOf(c.ID),
+			"cooldown_remaining_sec": s.scheduler.cooldownRemainingSec(c.ID),
+			"cooldown_until":        s.scheduler.cooldownUntil(c.ID),
+			"proxy_url":             c.ProxyURL,
+		}
+		if rl := rlSnap[c.ID]; rl != nil {
+			item["rate_limits"] = rl
+		}
+		out = append(out, item)
 	}
 	return out
 }
@@ -388,6 +440,9 @@ func (s *Service) mgmtDeleteCredential(id string) (ManagementResponse, error) {
 	delete(s.creds, id)
 	delete(s.authFiles, id)
 	s.revoked[id] = true
+	s.rateLimitsMu.Lock()
+	delete(s.rateLimits, id)
+	s.rateLimitsMu.Unlock()
 	return mgmtJSON(200, map[string]any{"deleted": true})
 }
 
@@ -447,7 +502,66 @@ func (s *Service) mgmtRefreshCredential(r ManagementRequest) (ManagementResponse
 	if err := s.persistCredential(c, filename); err != nil {
 		return mgmtJSON(500, map[string]any{"error": err.Error()})
 	}
+	// Best-effort refresh of advisory Codex rate-limit windows right after token refresh.
+	_, _ = s.ReadAccountRateLimits(c, r.HostCallbackID)
 	return mgmtJSON(200, map[string]any{"items": s.sanitizedCredentials()})
+}
+
+func (s *Service) mgmtReadRateLimits(r ManagementRequest) (ManagementResponse, error) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if len(r.Body) > 0 {
+		_ = json.Unmarshal(r.Body, &in)
+	}
+	targetID := firstNonEmpty(strings.TrimSpace(r.Query.Get("id")), strings.TrimSpace(in.ID))
+	creds := s.listCredentialsSorted()
+	var targets []Credential
+	for _, c := range creds {
+		if targetID != "" {
+			if c.ID == targetID {
+				targets = append(targets, c)
+				break
+			}
+			continue
+		}
+		if !c.Disabled && (c.AccessToken != "" || c.RefreshToken != "" || c.SessionToken != "") {
+			targets = append(targets, c)
+		}
+	}
+	if targetID != "" && len(targets) == 0 {
+		return mgmtJSON(404, map[string]any{"error": "credential not found"})
+	}
+
+	results := map[string]*AccountRateLimits{}
+	var errs []string
+	for _, c := range targets {
+		fresh, changed, err := s.EnsureFreshCredential(c, r.HostCallbackID)
+		if err != nil {
+			errs = append(errs, c.Label+": "+redactSecrets(err.Error(), c))
+			continue
+		}
+		if changed {
+			s.mu.RLock()
+			fn := s.authFiles[c.ID]
+			s.mu.RUnlock()
+			_ = s.persistCredential(fresh, fn)
+		}
+		rl, err := s.ReadAccountRateLimits(fresh, r.HostCallbackID)
+		if err != nil {
+			errs = append(errs, fresh.Label+": "+redactSecrets(err.Error(), fresh))
+			continue
+		}
+		results[fresh.ID] = rl
+	}
+	if targetID != "" && len(results) == 0 && len(errs) > 0 {
+		return mgmtJSON(502, map[string]any{"error": strings.Join(errs, "; "), "items": s.sanitizedCredentials()})
+	}
+	return mgmtJSON(200, map[string]any{
+		"rate_limits": results,
+		"errors":      errs,
+		"items":       s.sanitizedCredentials(),
+	})
 }
 
 func (s *Service) mgmtOAuthStart() (ManagementResponse, error) {
@@ -569,7 +683,7 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 		ReasoningSummary: cfg.ReasoningSummary,
 		IncludeUsage:     true,
 	}
-	rawResp, err := s.ExecuteNonStream(cred, parsed, r.HostCallbackID)
+	rawResp, execMeta, err := s.ExecuteNonStreamWithMeta(cred, parsed, r.HostCallbackID)
 	if err != nil && isAuthExpiredErr(err) {
 		if refreshed, changed, rerr := s.ForceRefreshCredential(cred, r.HostCallbackID); rerr == nil && changed {
 			s.mu.RLock()
@@ -577,10 +691,11 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 			s.mu.RUnlock()
 			_ = s.persistCredential(refreshed, fn)
 			cred = refreshed
-			rawResp, err = s.ExecuteNonStream(cred, parsed, r.HostCallbackID)
+			rawResp, execMeta, err = s.ExecuteNonStreamWithMeta(cred, parsed, r.HostCallbackID)
 		}
 	}
 	if err != nil {
+		s.recordErrorLog(cred, rawModel, execMeta, err)
 		return mgmtJSON(502, map[string]any{
 			"error":            err.Error(),
 			"credential_id":    cred.ID,
@@ -588,6 +703,12 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 			"latency_ms":       time.Since(start).Milliseconds(),
 		})
 	}
+	if execMeta.ReroutedTo != "" {
+		s.recordErrorLog(cred, rawModel, execMeta, nil)
+	}
+	// Best-effort refresh of advisory Codex rate-limit windows for quick visibility during test.
+	rl, _ := s.ReadAccountRateLimits(cred, r.HostCallbackID)
+
 	var respObj map[string]any
 	_ = json.Unmarshal(rawResp, &respObj)
 	var reply, reasoning string
@@ -596,7 +717,7 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 		reply = asString(msg["content"])
 		reasoning = asString(msg["reasoning_content"])
 	}
-	return mgmtJSON(200, map[string]any{
+	out := map[string]any{
 		"ok":               true,
 		"credential_id":    cred.ID,
 		"credential_label": cred.Label,
@@ -608,5 +729,14 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 		"reply":            reply,
 		"reasoning":        reasoning,
 		"usage":            respObj["usage"],
-	})
+	}
+	if rl != nil {
+		out["rate_limits"] = rl
+	}
+	if execMeta.ReroutedTo != "" {
+		out["rerouted_from"] = execMeta.ReroutedFrom
+		out["rerouted_to"] = execMeta.ReroutedTo
+		out["rerouted_reason"] = execMeta.ReroutedReason
+	}
+	return mgmtJSON(200, out)
 }

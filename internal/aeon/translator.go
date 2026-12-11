@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -48,6 +49,7 @@ type ParsedRequest struct {
 	ToolRegistry           map[string]ToolBridgeEntry
 	ToolResults            []ToolResultItem
 	InputItems             []map[string]any
+	FullInputItems         []map[string]any
 	LatestInputItems       []map[string]any
 	ConversationPrefixHash string
 	ConfigFingerprint      string
@@ -926,6 +928,8 @@ func formatTurnsToInput(turns []convTurn, latestOnly bool) []map[string]any {
 		}
 		if t.text != "" {
 			lines = append(lines, label+":\n"+t.text)
+		} else if i < len(filtered)-1 && len(t.images) > 0 {
+			lines = append(lines, label+":\n[Historical Image]")
 		}
 		if i == len(filtered)-1 && len(t.images) > 0 {
 			imgs = append(imgs, t.images...)
@@ -981,6 +985,13 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 				continue
 			}
 			switch itType {
+			case "image_generation_call":
+				placeholder := "[Generated Image]"
+				if rp := firstNonEmpty(asString(item["revised_prompt"]), asString(item["revisedPrompt"])); rp != "" {
+					placeholder = "[Generated Image: " + rp + "]"
+				}
+				turns = append(turns, convTurn{role: "assistant", text: placeholder})
+				continue
 			case "function_call":
 				args := firstNonEmpty(asString(item["arguments"]), "{}")
 				fullName := asString(item["name"])
@@ -1025,6 +1036,14 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 					devParts = append(devParts, text)
 				}
 			default:
+				if role == "assistant" && len(imgs) > 0 {
+					if text != "" {
+						text += "\n[Generated Image]"
+					} else {
+						text = "[Generated Image]"
+					}
+					imgs = nil
+				}
 				turns = append(turns, convTurn{role: role, text: text, images: imgs})
 			}
 		}
@@ -1095,6 +1114,11 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 		latestItems = nil
 	}
 
+	var fullInputItems []map[string]any
+	if prevID != "" && len(turns) > 1 {
+		fullInputItems = formatTurnsToInput(turns, false)
+	}
+
 	return ParsedRequest{
 		Protocol:               "openai-response",
 		RequestedModel:         rawModel,
@@ -1110,6 +1134,7 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 		ToolRegistry:           toolRegistry,
 		ToolResults:            toolResults,
 		InputItems:             formatTurnsToInput(turns, prevID != ""),
+		FullInputItems:         fullInputItems,
 		LatestInputItems:       latestItems,
 		ConversationPrefixHash: prefixHash,
 		ConfigFingerprint:      cfgFP,
@@ -1168,6 +1193,20 @@ func parseChatBody(body map[string]any, rawModel, model, effort, serviceTier str
 					combined += "\n" + strings.Join(lines, "\n")
 				} else {
 					combined = strings.Join(lines, "\n")
+				}
+			}
+			if role == "assistant" {
+				hasAssistantImg := len(imgs) > 0
+				if rawImgs, ok := m["images"].([]any); ok && len(rawImgs) > 0 {
+					hasAssistantImg = true
+				}
+				if hasAssistantImg {
+					if combined != "" {
+						combined += "\n[Generated Image]"
+					} else {
+						combined = "[Generated Image]"
+					}
+					imgs = nil
 				}
 			}
 			turns = append(turns, convTurn{role: role, text: combined, images: imgs})
@@ -1247,6 +1286,14 @@ func parseClaudeBody(body map[string]any, rawModel, model, effort, serviceTier s
 		}
 		role := strings.ToLower(firstNonEmpty(asString(m["role"]), "user"))
 		text, imgs := extractTextAndImages(m["content"])
+		if role == "assistant" && len(imgs) > 0 {
+			if text != "" {
+				text += "\n[Generated Image]"
+			} else {
+				text = "[Generated Image]"
+			}
+			imgs = nil
+		}
 		turns = append(turns, convTurn{role: role, text: text, images: imgs})
 	}
 	if len(msgs) > 0 {
@@ -1379,7 +1426,7 @@ func toChatUsage(u *AeonUsage) map[string]any {
 	}
 }
 
-func buildResponsesObject(id string, createdAt int64, model, effort, serviceTier, prevRespID, status, text, reasoningText string, toolCalls []AeonToolCall, msgItemID, reasoningItemID string, usage *AeonUsage) map[string]any {
+func buildResponsesObject(id string, createdAt int64, model, effort, serviceTier, prevRespID, status, text, reasoningText string, toolCalls []AeonToolCall, generatedImages []AeonGeneratedImage, msgItemID, reasoningItemID string, usage *AeonUsage) map[string]any {
 	output := []any{}
 	if reasoningText != "" {
 		st := "in_progress"
@@ -1393,7 +1440,7 @@ func buildResponsesObject(id string, createdAt int64, model, effort, serviceTier
 			"summary": []any{map[string]any{"type": "summary_text", "text": reasoningText}},
 		})
 	}
-	if text != "" || (status == "completed" && len(toolCalls) == 0) {
+	if text != "" || (status == "completed" && len(toolCalls) == 0 && len(generatedImages) == 0) {
 		st := "in_progress"
 		if status == "completed" {
 			st = "completed"
@@ -1409,6 +1456,18 @@ func buildResponsesObject(id string, createdAt int64, model, effort, serviceTier
 				"annotations": []any{},
 			}},
 		})
+	}
+	for _, img := range generatedImages {
+		item := map[string]any{
+			"id":     img.ID,
+			"type":   "image_generation_call",
+			"status": "completed",
+			"result": img.ResultBase64,
+		}
+		if img.RevisedPrompt != "" {
+			item["revised_prompt"] = img.RevisedPrompt
+		}
+		output = append(output, item)
 	}
 	for _, tc := range toolCalls {
 		if tc.IsCustom {
@@ -1520,8 +1579,24 @@ func (t *itemTextTracker) completeItem(itemID, fullText string) (string, error) 
 	return t.appendDelta(itemID, fullText[cur:])
 }
 
+// ExecMeta carries observability metadata from an executed Codex Aeon turn.
+type ExecMeta struct {
+	ThreadID       string
+	TurnID         string
+	EffectiveModel string
+	ReroutedFrom   string
+	ReroutedTo     string
+	ReroutedReason string
+}
+
 // ExecuteNonStream runs a full Codex Aeon turn and returns the JSON response payload in the requested protocol.
 func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callbackID string) ([]byte, error) {
+	payload, _, err := s.ExecuteNonStreamWithMeta(cred, parsed, callbackID)
+	return payload, err
+}
+
+// ExecuteNonStreamWithMeta runs a full Codex Aeon turn and returns both the JSON payload and turn observability metadata.
+func (s *Service) ExecuteNonStreamWithMeta(cred Credential, parsed ParsedRequest, callbackID string) ([]byte, ExecMeta, error) {
 	respID := "resp_" + randHex(12)
 	chatID := "chatcmpl-" + randHex(12)
 	msgID := "msg_" + randHex(12)
@@ -1531,9 +1606,12 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 	tracker := newItemTextTracker()
 	var usage *AeonUsage
 	var toolCalls []AeonToolCall
+	var generatedImages []AeonGeneratedImage
 	effectiveModel := parsed.Model
 	appliedTier := parsed.ServiceTier
-	var threadID, turnErr string
+	var threadID, turnID, turnErr string
+	var turnAPIErr *APIError
+	var meta ExecMeta
 
 	opts := AeonExecOptions{
 		CallbackID:             callbackID,
@@ -1541,6 +1619,7 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 		Effort:                 parsed.Effort,
 		ServiceTier:            parsed.ServiceTier,
 		InputItems:             parsed.InputItems,
+		FullInputItems:         parsed.FullInputItems,
 		LatestInputItems:       parsed.LatestInputItems,
 		ConversationPrefixHash: parsed.ConversationPrefixHash,
 		BaseInstructions:       parsed.BaseInstructions,
@@ -1558,7 +1637,15 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 		switch ev.Type {
 		case "thread_ready":
 			threadID = ev.ThreadID
+			turnID = ev.TurnID
 			appliedTier = ev.ServiceTier
+		case "model_rerouted":
+			if ev.ReroutedTo != "" {
+				effectiveModel = ev.ReroutedTo
+				meta.ReroutedFrom = ev.ReroutedFrom
+				meta.ReroutedTo = ev.ReroutedTo
+				meta.ReroutedReason = ev.ReroutedReason
+			}
 		case "reasoning_delta":
 			if reasoningBuf.Len()+len(ev.Delta) <= maxAccumulatedTextBytes {
 				reasoningBuf.WriteString(ev.Delta)
@@ -1581,6 +1668,10 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 			if ev.ToolCall != nil {
 				toolCalls = append(toolCalls, *ev.ToolCall)
 			}
+		case "image_generated":
+			if ev.Image != nil {
+				generatedImages = append(generatedImages, *ev.Image)
+			}
 		case "token_usage":
 			usage = ev.Usage
 		case "turn_completed":
@@ -1590,16 +1681,31 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 			if ev.EffectiveModel != "" {
 				effectiveModel = ev.EffectiveModel
 			}
+			if ev.TurnID != "" {
+				turnID = ev.TurnID
+			}
+			if ev.ReroutedTo != "" {
+				meta.ReroutedFrom = ev.ReroutedFrom
+				meta.ReroutedTo = ev.ReroutedTo
+				meta.ReroutedReason = ev.ReroutedReason
+			}
 			appliedTier = ev.ServiceTier
 			turnErr = ev.Error
+			turnAPIErr = ev.TurnError
 		}
 		return nil
 	})
+	meta.ThreadID = threadID
+	meta.TurnID = turnID
+	meta.EffectiveModel = effectiveModel
 	if err != nil {
-		return nil, redactCredError(err, cred)
+		return nil, meta, redactCredError(err, cred)
+	}
+	if turnAPIErr != nil {
+		return nil, meta, redactCredError(turnAPIErr, cred)
 	}
 	if turnErr != "" {
-		return nil, fail(502, "upstream_error", redactSecrets(turnErr, cred))
+		return nil, meta, fail(502, "upstream_error", redactSecrets(turnErr, cred))
 	}
 
 	text := textBuf.String()
@@ -1617,16 +1723,26 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 	case "openai-response":
 		return mustJSON(buildResponsesObject(
 			respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID,
-			"completed", text, reasoningText, toolCalls, "msg_"+randHex(8), "rs_"+randHex(8), usage,
-		)), nil
+			"completed", text, reasoningText, toolCalls, generatedImages, "msg_"+randHex(8), "rs_"+randHex(8), usage,
+		)), meta, nil
 
 	case "claude":
 		content := []any{}
 		if reasoningText != "" {
 			content = append(content, map[string]any{"type": "thinking", "thinking": reasoningText})
 		}
-		if text != "" || len(toolCalls) == 0 {
+		if text != "" || (len(toolCalls) == 0 && len(generatedImages) == 0) {
 			content = append(content, map[string]any{"type": "text", "text": text})
+		}
+		for _, img := range generatedImages {
+			content = append(content, map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": img.MediaType,
+					"data":       img.ResultBase64,
+				},
+			})
 		}
 		for _, tc := range toolCalls {
 			input := tc.ArgumentsObj
@@ -1665,7 +1781,7 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 				"cache_read_input_tokens": cacheTok,
 				"output_tokens":           outTok,
 			},
-		}), nil
+		}), meta, nil
 
 	default:
 		msg := map[string]any{"role": "assistant"}
@@ -1676,6 +1792,18 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 		}
 		if reasoningText != "" {
 			msg["reasoning_content"] = reasoningText
+		}
+		if len(generatedImages) > 0 {
+			imgs := make([]any, 0, len(generatedImages))
+			for _, img := range generatedImages {
+				imgs = append(imgs, map[string]any{
+					"type": "image_url",
+					"image_url": map[string]any{
+						"url": "data:" + img.MediaType + ";base64," + img.ResultBase64,
+					},
+				})
+			}
+			msg["images"] = imgs
 		}
 		if len(toolCalls) > 0 {
 			tcs := make([]any, 0, len(toolCalls))
@@ -1711,7 +1839,7 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 				"finish_reason": finishReason,
 			}},
 			"usage": toChatUsage(usage),
-		}), nil
+		}), meta, nil
 	}
 }
 
@@ -1719,6 +1847,12 @@ func (s *Service) ExecuteNonStream(cred Credential, parsed ParsedRequest, callba
 // For "openai" (Chat Completions), bare JSON chunks are emitted (CPA wraps with "data: ...\n\n" and "[DONE]").
 // For "openai-response" and "claude", complete SSE frames ("event: ...\ndata: ...\n\n") are emitted.
 func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID string, emit func([]byte) error) error {
+	_, err := s.StreamToHostWithMeta(cred, parsed, callbackID, emit)
+	return err
+}
+
+// StreamToHostWithMeta runs a streaming turn and also returns turn observability metadata (such as modelRerouted).
+func (s *Service) StreamToHostWithMeta(cred Credential, parsed ParsedRequest, callbackID string, emit func([]byte) error) (ExecMeta, error) {
 	respID := "resp_" + randHex(12)
 	chatID := "chatcmpl-" + randHex(12)
 	msgID := "msg_" + randHex(12)
@@ -1731,9 +1865,11 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 	tracker := newItemTextTracker()
 	var usage *AeonUsage
 	var toolCalls []AeonToolCall
+	var generatedImages []AeonGeneratedImage
 	effectiveModel := parsed.Model
 	appliedTier := parsed.ServiceTier
-	var threadID string
+	var threadID, turnID string
+	var meta ExecMeta
 
 	openedEnvelope := false
 	reasoningOpened := false
@@ -1755,7 +1891,7 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 		openedEnvelope = true
 		switch parsed.Protocol {
 		case "openai-response":
-			initial := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "in_progress", "", "", nil, msgItemID, reasoningItemID, nil)
+			initial := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "in_progress", "", "", nil, nil, msgItemID, reasoningItemID, nil)
 			if err := emit(sseFrame("response.created", map[string]any{"type": "response.created", "sequence_number": seq, "response": initial})); err != nil {
 				return err
 			}
@@ -1993,6 +2129,7 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 		Effort:                 parsed.Effort,
 		ServiceTier:            parsed.ServiceTier,
 		InputItems:             parsed.InputItems,
+		FullInputItems:         parsed.FullInputItems,
 		LatestInputItems:       parsed.LatestInputItems,
 		ConversationPrefixHash: parsed.ConversationPrefixHash,
 		BaseInstructions:       parsed.BaseInstructions,
@@ -2007,12 +2144,21 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 	}
 
 	var turnErr string
+	var turnAPIErr *APIError
 	err := s.ExecuteAeonTurn(cred, opts, func(ev AeonEvent) error {
 		switch ev.Type {
 		case "thread_ready":
 			threadID = ev.ThreadID
+			turnID = ev.TurnID
 			appliedTier = ev.ServiceTier
 			return emitOpening()
+		case "model_rerouted":
+			if ev.ReroutedTo != "" {
+				effectiveModel = ev.ReroutedTo
+				meta.ReroutedFrom = ev.ReroutedFrom
+				meta.ReroutedTo = ev.ReroutedTo
+				meta.ReroutedReason = ev.ReroutedReason
+			}
 		case "reasoning_delta":
 			if err := openReasoning(); err != nil {
 				return err
@@ -2200,6 +2346,88 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 					}},
 				}))
 			}
+		case "image_generated":
+			if ev.Image == nil {
+				return nil
+			}
+			if err := emitOpening(); err != nil {
+				return err
+			}
+			if err := closeReasoning(); err != nil {
+				return err
+			}
+			if err := closeText(); err != nil {
+				return err
+			}
+			img := *ev.Image
+			generatedImages = append(generatedImages, img)
+			switch parsed.Protocol {
+			case "openai-response":
+				outIdx := nextOutputIdx
+				nextOutputIdx++
+				addedItem := map[string]any{
+					"id":     img.ID,
+					"type":   "image_generation_call",
+					"status": "in_progress",
+					"result": nil,
+				}
+				doneItem := map[string]any{
+					"id":     img.ID,
+					"type":   "image_generation_call",
+					"status": "completed",
+					"result": img.ResultBase64,
+				}
+				if img.RevisedPrompt != "" {
+					doneItem["revised_prompt"] = img.RevisedPrompt
+				}
+				if err := emit(sseFrame("response.output_item.added", map[string]any{
+					"type": "response.output_item.added", "sequence_number": seq, "output_index": outIdx,
+					"item": addedItem,
+				})); err != nil {
+					return err
+				}
+				seq++
+				if err := emit(sseFrame("response.output_item.done", map[string]any{
+					"type": "response.output_item.done", "sequence_number": seq, "output_index": outIdx,
+					"item": doneItem,
+				})); err != nil {
+					return err
+				}
+				seq++
+			case "claude":
+				idx := claudeBlockIdx
+				claudeBlockIdx++
+				if err := emit(sseFrame("content_block_start", map[string]any{
+					"type": "content_block_start", "index": idx,
+					"content_block": map[string]any{
+						"type": "image",
+						"source": map[string]any{
+							"type":       "base64",
+							"media_type": img.MediaType,
+							"data":       img.ResultBase64,
+						},
+					},
+				})); err != nil {
+					return err
+				}
+				return emit(sseFrame("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx}))
+			default:
+				return emit(mustJSON(map[string]any{
+					"id": chatID, "object": "chat.completion.chunk", "created": createdAt, "model": effectiveModel,
+					"choices": []any{map[string]any{
+						"index": 0,
+						"delta": map[string]any{
+							"images": []any{map[string]any{
+								"type": "image_url",
+								"image_url": map[string]any{
+									"url": "data:" + img.MediaType + ";base64," + img.ResultBase64,
+								},
+							}},
+						},
+						"finish_reason": nil,
+					}},
+				}))
+			}
 		case "token_usage":
 			usage = ev.Usage
 		case "turn_completed":
@@ -2209,43 +2437,72 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 			if ev.EffectiveModel != "" {
 				effectiveModel = ev.EffectiveModel
 			}
+			if ev.TurnID != "" {
+				turnID = ev.TurnID
+			}
+			if ev.ReroutedTo != "" {
+				meta.ReroutedFrom = ev.ReroutedFrom
+				meta.ReroutedTo = ev.ReroutedTo
+				meta.ReroutedReason = ev.ReroutedReason
+			}
 			appliedTier = ev.ServiceTier
 			turnErr = ev.Error
+			turnAPIErr = ev.TurnError
 		}
 		return nil
 	})
+	meta.ThreadID = threadID
+	meta.TurnID = turnID
+	meta.EffectiveModel = effectiveModel
 	if err != nil {
 		err = redactCredError(err, cred)
+		errCode := "upstream_error"
+		if apiErr, ok := err.(*APIError); ok && apiErr.Code != "" {
+			errCode = apiErr.Code
+		}
 		if openedEnvelope && parsed.Protocol == "openai-response" {
-			failedResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "failed", textBuf.String(), reasoningBuf.String(), toolCalls, msgItemID, reasoningItemID, usage)
-			failedResp["error"] = map[string]any{"code": "upstream_error", "message": err.Error()}
+			failedResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "failed", textBuf.String(), reasoningBuf.String(), toolCalls, generatedImages, msgItemID, reasoningItemID, usage)
+			failedResp["error"] = map[string]any{"code": errCode, "message": err.Error()}
 			_ = emit(sseFrame("response.failed", map[string]any{"type": "response.failed", "sequence_number": seq, "response": failedResp}))
 		}
-		return err
+		return meta, err
+	}
+	if turnAPIErr != nil {
+		redactedErr := redactCredError(turnAPIErr, cred)
+		errCode := "upstream_error"
+		if apiErr, ok := redactedErr.(*APIError); ok && apiErr.Code != "" {
+			errCode = apiErr.Code
+		}
+		if openedEnvelope && parsed.Protocol == "openai-response" {
+			failedResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "failed", textBuf.String(), reasoningBuf.String(), toolCalls, generatedImages, msgItemID, reasoningItemID, usage)
+			failedResp["error"] = map[string]any{"code": errCode, "message": redactedErr.Error()}
+			_ = emit(sseFrame("response.failed", map[string]any{"type": "response.failed", "sequence_number": seq, "response": failedResp}))
+		}
+		return meta, redactedErr
 	}
 	if turnErr != "" {
 		msg := redactSecrets(turnErr, cred)
 		if openedEnvelope && parsed.Protocol == "openai-response" {
-			failedResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "failed", textBuf.String(), reasoningBuf.String(), toolCalls, msgItemID, reasoningItemID, usage)
+			failedResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "failed", textBuf.String(), reasoningBuf.String(), toolCalls, generatedImages, msgItemID, reasoningItemID, usage)
 			failedResp["error"] = map[string]any{"code": "upstream_error", "message": msg}
 			_ = emit(sseFrame("response.failed", map[string]any{"type": "response.failed", "sequence_number": seq, "response": failedResp}))
 		}
-		return fail(502, "upstream_error", msg)
+		return meta, fail(502, "upstream_error", msg)
 	}
 
 	if err := emitOpening(); err != nil {
-		return err
+		return meta, err
 	}
 	if err := closeReasoning(); err != nil {
-		return err
+		return meta, err
 	}
-	if !textOpened && len(toolCalls) == 0 {
+	if !textOpened && len(toolCalls) == 0 && len(generatedImages) == 0 {
 		if err := openText(); err != nil {
-			return err
+			return meta, err
 		}
 	}
 	if err := closeText(); err != nil {
-		return err
+		return meta, err
 	}
 
 	if parsed.Protocol == "openai-response" && parsed.Store && threadID != "" {
@@ -2258,8 +2515,8 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 
 	switch parsed.Protocol {
 	case "openai-response":
-		doneResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "completed", textBuf.String(), reasoningBuf.String(), toolCalls, msgItemID, reasoningItemID, usage)
-		return emit(sseFrame("response.completed", map[string]any{"type": "response.completed", "sequence_number": seq, "response": doneResp}))
+		doneResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "completed", textBuf.String(), reasoningBuf.String(), toolCalls, generatedImages, msgItemID, reasoningItemID, usage)
+		return meta, emit(sseFrame("response.completed", map[string]any{"type": "response.completed", "sequence_number": seq, "response": doneResp}))
 	case "claude":
 		stopReason := "end_turn"
 		if len(toolCalls) > 0 {
@@ -2280,9 +2537,9 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
 			"usage": usageMap,
 		})); err != nil {
-			return err
+			return meta, err
 		}
-		return emit(sseFrame("message_stop", map[string]any{"type": "message_stop"}))
+		return meta, emit(sseFrame("message_stop", map[string]any{"type": "message_stop"}))
 	default:
 		finishReason := "stop"
 		if len(toolCalls) > 0 {
@@ -2296,17 +2553,25 @@ func (s *Service) StreamToHost(cred Credential, parsed ParsedRequest, callbackID
 			"id": chatID, "object": "chat.completion.chunk", "created": createdAt, "model": effectiveModel, "service_tier": tierOut,
 			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finishReason}},
 		})); err != nil {
-			return err
+			return meta, err
 		}
 		if parsed.IncludeUsage && usage != nil {
-			return emit(mustJSON(map[string]any{
+			return meta, emit(mustJSON(map[string]any{
 				"id": chatID, "object": "chat.completion.chunk", "created": createdAt, "model": effectiveModel,
 				"choices": []any{}, "usage": toChatUsage(usage),
 			}))
 		}
-		return nil
+		return meta, nil
 	}
 }
+
+var (
+	reBearerToken  = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	reJWTToken     = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+`)
+	reRefreshToken = regexp.MustCompile(`\brt[_.][A-Za-z0-9._-]{8,}`)
+	reAPIKey       = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{12,}`)
+	reJSONSecret   = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|session_token|id_token|api_key|authorization)"\s*:\s*")[^"]+(")`)
+)
 
 func redactSecrets(msg string, cred Credential) string {
 	if cred.AccessToken != "" {
@@ -2318,6 +2583,11 @@ func redactSecrets(msg string, cred Credential) string {
 	if cred.SessionToken != "" {
 		msg = strings.ReplaceAll(msg, cred.SessionToken, "[redacted]")
 	}
+	msg = reBearerToken.ReplaceAllString(msg, "${1}[redacted]")
+	msg = reJWTToken.ReplaceAllString(msg, "[redacted-jwt]")
+	msg = reRefreshToken.ReplaceAllString(msg, "[redacted-rt]")
+	msg = reAPIKey.ReplaceAllString(msg, "[redacted-key]")
+	msg = reJSONSecret.ReplaceAllString(msg, "${1}[redacted]${2}")
 	return msg
 }
 

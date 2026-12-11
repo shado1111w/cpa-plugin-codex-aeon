@@ -151,23 +151,82 @@ func (c Credential) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+// RateLimitWindow describes one Codex account quota window (5h primary or 7d secondary).
+type RateLimitWindow struct {
+	UsedPercent        float64 `json:"used_percent"`
+	ResetAt            int64   `json:"reset_at,omitempty"`
+	WindowDurationMins int     `json:"window_duration_mins,omitempty"`
+}
+
+// CreditsInfo describes Codex account credits returned by ReadAccountRateLimits.
+type CreditsInfo struct {
+	HasCredits bool   `json:"has_credits"`
+	Unlimited  bool   `json:"unlimited"`
+	Balance    string `json:"balance,omitempty"`
+}
+
+// AccountRateLimits holds advisory Codex quota windows for UI visibility only.
+// Note: aeon_child is not auto-disabled when the 7d Codex window reaches 100%.
+type AccountRateLimits struct {
+	LimitID              string           `json:"limit_id,omitempty"`
+	PlanType             string           `json:"plan_type,omitempty"`
+	RateLimitReachedType string           `json:"rate_limit_reached_type,omitempty"`
+	Primary              *RateLimitWindow `json:"primary,omitempty"`
+	Secondary            *RateLimitWindow `json:"secondary,omitempty"`
+	Credits              *CreditsInfo     `json:"credits,omitempty"`
+	FetchedAt            int64            `json:"fetched_at"`
+	AdvisoryOnly         bool             `json:"advisory_only"`
+	Note                 string           `json:"note,omitempty"`
+}
+
+// UpstreamErrorLog captures a single redacted upstream error or modelRerouted event for observability.
+type UpstreamErrorLog struct {
+	Timestamp       int64  `json:"timestamp"`
+	CredentialID    string `json:"credential_id,omitempty"`
+	CredentialLabel string `json:"credential_label,omitempty"`
+	Model           string `json:"model,omitempty"`
+	HTTPStatus      int    `json:"http_status"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	Message         string `json:"message,omitempty"`
+	Rerouted        bool   `json:"rerouted"`
+	ReroutedFrom    string `json:"rerouted_from,omitempty"`
+	ReroutedTo      string `json:"rerouted_to,omitempty"`
+	ReroutedReason  string `json:"rerouted_reason,omitempty"`
+}
+
 // Config holds minimal persistent settings for the plugin.
 type Config struct {
-	DataDir            string        `json:"data_dir" yaml:"data_dir"`
-	ASBGrpcURL         string        `json:"asb_grpc_url" yaml:"asb_grpc_url"`
-	DefaultEffort      string        `json:"default_effort" yaml:"default_effort"`
-	DefaultServiceTier string        `json:"default_service_tier" yaml:"default_service_tier"`
-	SchedulingStrategy string        `json:"scheduling_strategy" yaml:"scheduling_strategy"`
-	PinnedCredentialID string        `json:"pinned_credential_id" yaml:"pinned_credential_id"`
-	ExposeSpeedModels  *bool         `json:"expose_speed_models,omitempty" yaml:"expose_speed_models,omitempty"`
-	DirectUTLS         *bool         `json:"direct_utls,omitempty" yaml:"direct_utls,omitempty"`
-	ReasoningSummary   bool          `json:"reasoning_summary" yaml:"reasoning_summary"`
-	WarmPool           bool          `json:"warm_pool" yaml:"warm_pool"`
-	TimeoutSeconds     int           `json:"timeout_seconds" yaml:"timeout_seconds"`
-	Models             []ModelConfig `json:"models" yaml:"models"`
+	DataDir               string        `json:"data_dir" yaml:"data_dir"`
+	ASBGrpcURL            string        `json:"asb_grpc_url" yaml:"asb_grpc_url"`
+	DefaultEffort         string        `json:"default_effort" yaml:"default_effort"`
+	DefaultServiceTier    string        `json:"default_service_tier" yaml:"default_service_tier"`
+	SchedulingStrategy    string        `json:"scheduling_strategy" yaml:"scheduling_strategy"`
+	PinnedCredentialID    string        `json:"pinned_credential_id" yaml:"pinned_credential_id"`
+	CooldownSeconds       *int          `json:"cooldown_seconds,omitempty" yaml:"cooldown_seconds,omitempty"`
+	MaxInflightPerAccount int           `json:"max_inflight_per_account,omitempty" yaml:"max_inflight_per_account,omitempty"`
+	ExposeSpeedModels     *bool         `json:"expose_speed_models,omitempty" yaml:"expose_speed_models,omitempty"`
+	DirectUTLS            *bool         `json:"direct_utls,omitempty" yaml:"direct_utls,omitempty"`
+	ReasoningSummary      bool          `json:"reasoning_summary" yaml:"reasoning_summary"`
+	WarmPool              bool          `json:"warm_pool" yaml:"warm_pool"`
+	TimeoutSeconds        int           `json:"timeout_seconds" yaml:"timeout_seconds"`
+	Models                []ModelConfig `json:"models" yaml:"models"`
 }
 
 func boolPtr(v bool) *bool { return &v }
+func intPtr(v int) *int    { return &v }
+
+func (c Config) EffectiveCooldownSeconds() int {
+	if c.CooldownSeconds == nil {
+		return 60
+	}
+	if *c.CooldownSeconds < 0 {
+		return 0
+	}
+	if *c.CooldownSeconds > 3600 {
+		return 3600
+	}
+	return *c.CooldownSeconds
+}
 
 func (c Config) SpeedModelsEnabled() bool {
 	if c.ExposeSpeedModels == nil {
@@ -185,18 +244,20 @@ func (c Config) DirectUTLSEnabled() bool {
 
 func DefaultConfig() Config {
 	return Config{
-		DataDir:            "plugins/codex-aeon-data",
-		ASBGrpcURL:         DefaultASBGrpcURL,
-		DefaultEffort:      "medium",
-		DefaultServiceTier: "",
-		SchedulingStrategy: StrategyRoundRobin,
-		PinnedCredentialID: "",
-		ExposeSpeedModels:  boolPtr(true),
-		DirectUTLS:         boolPtr(true),
-		ReasoningSummary:   true,
-		WarmPool:           true,
-		TimeoutSeconds:     300,
-		Models:             DefaultModels(),
+		DataDir:               "plugins/codex-aeon-data",
+		ASBGrpcURL:            DefaultASBGrpcURL,
+		DefaultEffort:         "medium",
+		DefaultServiceTier:    "",
+		SchedulingStrategy:    StrategyRoundRobin,
+		PinnedCredentialID:    "",
+		CooldownSeconds:       intPtr(60),
+		MaxInflightPerAccount: 0,
+		ExposeSpeedModels:     boolPtr(true),
+		DirectUTLS:            boolPtr(true),
+		ReasoningSummary:      true,
+		WarmPool:              true,
+		TimeoutSeconds:        300,
+		Models:                DefaultModels(),
 	}
 }
 
@@ -211,6 +272,17 @@ func (c *Config) Normalize() {
 	c.DefaultServiceTier = NormalizeServiceTier(c.DefaultServiceTier, "")
 	c.SchedulingStrategy = NormalizeSchedulingStrategy(c.SchedulingStrategy)
 	c.PinnedCredentialID = strings.TrimSpace(c.PinnedCredentialID)
+	if c.CooldownSeconds == nil {
+		c.CooldownSeconds = intPtr(60)
+	} else {
+		v := c.EffectiveCooldownSeconds()
+		c.CooldownSeconds = intPtr(v)
+	}
+	if c.MaxInflightPerAccount < 0 {
+		c.MaxInflightPerAccount = 0
+	} else if c.MaxInflightPerAccount > 1000 {
+		c.MaxInflightPerAccount = 1000
+	}
 	if c.TimeoutSeconds <= 0 || c.TimeoutSeconds > 3600 {
 		c.TimeoutSeconds = 300
 	}

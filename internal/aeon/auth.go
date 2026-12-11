@@ -44,14 +44,32 @@ func DecodeJWTPayload(jwt string) map[string]any {
 	return out
 }
 
+func validUpstreamAccountID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "@") {
+		return ""
+	}
+	return s
+}
+
+// resolveUpstreamAccountID returns the real upstream ChatGPT-Account-Id, prioritizing the Access Token JWT's
+// https://api.openai.com/auth -> chatgpt_account_id claim over saved AccountID fields and never returning an email.
+func resolveUpstreamAccountID(cred Credential) string {
+	meta := ExtractTokenMeta(cred.AccessToken, cred.IDToken, cred.AccountID)
+	return validUpstreamAccountID(meta.AccountID)
+}
+
 // ExtractTokenMeta reads account_id, email, plan, exp, and user_id from AT / ID token JWTs.
+// Priority for AccountID: AT JWT auth.chatgpt_account_id > ID JWT auth.chatgpt_account_id > JWT account_id > explicitAccountID (never email).
 func ExtractTokenMeta(accessToken, idToken, explicitAccountID string) TokenMeta {
 	ap := DecodeJWTPayload(accessToken)
 	ip := DecodeJWTPayload(idToken)
 
-	authClaim := asMap(ap["https://api.openai.com/auth"])
+	apAuth := asMap(ap["https://api.openai.com/auth"])
+	ipAuth := asMap(ip["https://api.openai.com/auth"])
+	authClaim := apAuth
 	if len(authClaim) == 0 {
-		authClaim = asMap(ip["https://api.openai.com/auth"])
+		authClaim = ipAuth
 	}
 	profileClaim := asMap(ap["https://api.openai.com/profile"])
 	if len(profileClaim) == 0 {
@@ -59,10 +77,11 @@ func ExtractTokenMeta(accessToken, idToken, explicitAccountID string) TokenMeta 
 	}
 
 	accountID := firstNonEmpty(
-		strings.TrimSpace(explicitAccountID),
-		asString(authClaim["chatgpt_account_id"]),
-		asString(ap["account_id"]),
-		asString(ip["account_id"]),
+		validUpstreamAccountID(asString(apAuth["chatgpt_account_id"])),
+		validUpstreamAccountID(asString(ipAuth["chatgpt_account_id"])),
+		validUpstreamAccountID(asString(ap["account_id"])),
+		validUpstreamAccountID(asString(ip["account_id"])),
+		validUpstreamAccountID(explicitAccountID),
 	)
 	email := firstNonEmpty(
 		asString(profileClaim["email"]),

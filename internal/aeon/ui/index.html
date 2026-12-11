@@ -61,6 +61,9 @@
   .test-out { margin-top: 10px; background: var(--card-alt); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px; white-space: pre-wrap; display: none; }
   .test-out.show { display: block; }
   label.switch { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+  aside.quota-note { margin: 8px 0 12px; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--card-alt); border-radius: 6px; font-size: 12px; color: var(--muted); }
+  .rl-box { display: flex; flex-direction: column; gap: 3px; font-size: 11px; min-width: 145px; }
+  .rl-line { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -99,6 +102,7 @@
       <div class="row">
         <button class="primary" onclick="startOAuthLogin()">OAuth 登录拿 AT+RT</button>
         <button onclick="importCPACodex()">一键导入 CPA Codex 凭据</button>
+        <button id="btnAllRateLimits" onclick="fetchRateLimits('')">刷新全部额度</button>
       </div>
     </div>
 
@@ -134,8 +138,8 @@
       <span class="muted">导入后自动写入 CPA auth-dir 并参与 OAuth 自动续期</span>
     </div>
 
-    <div class="row" style="margin-bottom:14px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card-alt)">
-      <div class="field" style="max-width:220px">
+    <div class="row" style="margin-bottom:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--card-alt)">
+      <div class="field" style="max-width:210px">
         <label>多账号调度策略</label>
         <select id="cfgStrategy" onchange="onStrategyChange()">
           <option value="round-robin">轮询 (round-robin)</option>
@@ -145,20 +149,32 @@
           <option value="pinned">指定账号 (pinned)</option>
         </select>
       </div>
-      <div class="field" id="pinnedWrap" style="max-width:260px;display:none">
+      <div class="field" id="pinnedWrap" style="max-width:240px;display:none">
         <label>指定账号（不可用时自动回退）</label>
         <select id="cfgPinned"></select>
+      </div>
+      <div class="field" style="max-width:145px;min-width:120px">
+        <label>错误冷却秒数 (429/连503)</label>
+        <input id="cfgCooldown" type="number" min="0" max="3600" value="60" title="设为 0 关闭冷却">
+      </div>
+      <div class="field" style="max-width:155px;min-width:125px">
+        <label>单号软并发上限 (0=仅负载均衡)</label>
+        <input id="cfgMaxInflight" type="number" min="0" max="1000" value="0" title="0 表示不硬性截断，但优先选当前并发最少账号">
       </div>
       <div style="padding-top:18px">
         <button class="primary" onclick="saveScheduling()">保存调度策略</button>
       </div>
-      <div class="muted" style="padding-top:18px">优先级数字越大越优先；同优先级按上方策略调度，429/异常由 CPA 自动冷却切号</div>
+      <div class="muted" style="width:100%;font-size:12px">优先级数字越大越优先；同优先级自动跳过冷却中账号并优先选择活跃并发最少的账号，全部冷却时自动退化选择最早解冻的账号。</div>
     </div>
+
+    <aside class="quota-note">
+      <strong>Codex 额度窗口说明（aside 仅作参考）：</strong>下方展示的 5h / 7d 百分比与 Credits 余额来自 <span class="mono">DiscoveryService/ReadAccountRateLimits</span> 的 <span class="mono">codex</span> 窗口实时快照，<strong>仅作展示参考</strong>；<strong>不会因为 7d 达到 100% 就自动禁用 <span class="mono">aeon_child</span> 账号</strong>。
+    </aside>
 
     <div class="table-wrap">
     <table>
-      <thead><tr><th>账号 / 备注</th><th>来源</th><th>Token</th><th>AT 过期</th><th style="width:88px">优先级</th><th>调度次数</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
-      <tbody id="credRows"><tr><td colspan="8" class="muted">加载中...</td></tr></tbody>
+      <thead><tr><th>账号 / 备注</th><th>来源</th><th>Token</th><th>AT 过期</th><th>Codex 窗口 (参考)</th><th style="width:80px">优先级</th><th>调度 / 并发</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody id="credRows"><tr><td colspan="9" class="muted">加载中...</td></tr></tbody>
     </table>
     </div>
   </div>
@@ -222,6 +238,24 @@
       <button class="primary" id="btnTest" onclick="runTest()">发送测试</button>
     </div>
     <div class="test-out mono" id="testOut"></div>
+  </div>
+
+  <!-- Error & Reroute Logs -->
+  <div class="card">
+    <div class="card-head">
+      <h2>4. 上游错误与重路由日志 <span class="badge" id="errCountBadge">0 / 100</span></h2>
+      <div class="row">
+        <button onclick="loadErrorLogs()">刷新日志</button>
+        <button class="danger" onclick="clearErrorLogs()">清空日志</button>
+      </div>
+    </div>
+    <div class="muted" style="margin-bottom:10px">内存环形缓冲记录最近 100 条上游错误与模型重路由事件（自动屏蔽 Bearer Token、JWT、Refresh Token 与 Key）。</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th style="width:155px">时间</th><th>凭据</th><th>模型</th><th style="width:72px">状态码</th><th>错误码 / 重路由</th><th>脱敏详情</th></tr></thead>
+        <tbody id="errRows"><tr><td colspan="6" class="muted">暂无错误或重路由记录</td></tr></tbody>
+      </table>
+    </div>
   </div>
 </div>
 
@@ -336,6 +370,34 @@
     return `<span class="pill ok">${label}</span> <span class="muted">${esc(dt)}</span>`;
   }
 
+  function fmtReset(sec) {
+    if (!sec) return '';
+    const ms = sec > 1e12 ? sec : sec * 1000;
+    const diff = ms - Date.now();
+    if (diff <= 0) return '即将重置';
+    const mins = Math.floor(diff / 60000);
+    if (mins >= 1440) return `${Math.floor(mins / 1440)}天${Math.floor((mins % 1440) / 60)}时后重置`;
+    if (mins >= 60) return `${Math.floor(mins / 60)}时${mins % 60}分后重置`;
+    return `${Math.max(1, mins)}分后重置`;
+  }
+  function fmtPctPill(label, win) {
+    if (!win) return '';
+    const pct = Math.round(Number(win.used_percent || 0));
+    const cls = pct >= 95 ? 'warn' : (pct >= 75 ? 'info' : 'ok');
+    const rst = fmtReset(win.reset_at);
+    return `<span class="pill ${cls}" title="${esc(rst || '参考窗口')}">${esc(label)} ${pct}%</span>`;
+  }
+  function fmtRateLimits(rl) {
+    if (!rl) return '<span class="muted">未查询</span>';
+    const pills = [fmtPctPill('5h', rl.primary), fmtPctPill('7d', rl.secondary)].filter(Boolean).join(' ');
+    const cr = rl.credits
+      ? (rl.credits.unlimited ? 'Credits: 无限' : (rl.credits.balance ? `Credits: ${rl.credits.balance}` : (rl.credits.has_credits ? 'Credits: 有' : '')))
+      : '';
+    const rst7 = rl.secondary?.reset_at ? fmtReset(rl.secondary.reset_at) : (rl.primary?.reset_at ? fmtReset(rl.primary.reset_at) : '');
+    const meta = [cr, rl.rate_limit_reached_type ? `状态:${rl.rate_limit_reached_type}` : '', rst7].filter(Boolean).join(' · ');
+    return `<div class="rl-box"><div class="rl-line">${pills || '<span class="muted">无窗口</span>'}</div>${meta ? `<div class="muted" style="font-size:11px">${esc(meta)}</div>` : ''}</div>`;
+  }
+
   function renderCreds(items) {
     currentCreds = items || [];
     const tb = document.getElementById('credRows');
@@ -352,10 +414,17 @@
     if (prevTest && [...testSel.options].some(o => o.value === prevTest)) testSel.value = prevTest;
 
     if (!currentCreds.length) {
-      tb.innerHTML = '<tr><td colspan="8" class="muted">暂无凭据，可点击上方「OAuth 登录拿 AT+RT」或手动粘贴 AT / RT / JSON</td></tr>';
+      tb.innerHTML = '<tr><td colspan="9" class="muted">暂无凭据，可点击上方「OAuth 登录拿 AT+RT」或手动粘贴 AT / RT / JSON</td></tr>';
       return;
     }
-    tb.innerHTML = currentCreds.map(c => `
+    tb.innerHTML = currentCreds.map(c => {
+      const cdSec = Number(c.cooldown_remaining_sec || 0);
+      const inf = Number(c.inflight || 0);
+      const statusHtml = [
+        c.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill warn">禁用</span>',
+        cdSec > 0 ? `<span class="pill err" title="429/连续503临时冷却中">冷却 ${cdSec}s</span>` : '',
+      ].filter(Boolean).join(' ');
+      return `
       <tr>
         <td>
           <div class="acct-cell" style="font-weight:600" title="${esc(c.label || c.id)}">${esc(c.label || c.id)}</div>
@@ -367,20 +436,23 @@
           ${c.has_rt ? '<span class="pill ok">RT</span>' : (c.has_st ? '<span class="pill info">ST</span>' : '<span class="pill warn">无RT</span>')}
         </td>
         <td>${fmtExp(c.expires_at)}</td>
+        <td>${fmtRateLimits(c.rate_limits)}</td>
         <td>
-          <input type="number" value="${Number(c.priority || 0)}" style="width:74px;padding:5px 7px" onchange="setCredPriority('${esc(c.id)}', this.value)" title="数值越大优先级越高">
+          <input type="number" value="${Number(c.priority || 0)}" style="width:68px;padding:5px 7px" onchange="setCredPriority('${esc(c.id)}', this.value)" title="数值越大优先级越高">
         </td>
-        <td class="mono muted">${Number(c.usage_count || 0)}</td>
-        <td>${c.enabled ? '<span class="pill ok">启用</span>' : '<span class="pill warn">禁用</span>'}</td>
+        <td class="mono muted">${Number(c.usage_count || 0)} ${inf > 0 ? `<span class="pill info">并发 ${inf}</span>` : ''}</td>
+        <td>${statusHtml}</td>
         <td style="text-align:right">
           <div class="row" style="justify-content:flex-end">
+            <button onclick="fetchRateLimits('${esc(c.id)}')">查额度</button>
             ${(c.has_rt || c.has_st) ? `<button onclick="refreshCred('${esc(c.id)}')">刷新</button>` : ''}
             <button onclick="toggleCred('${esc(c.id)}', ${!c.enabled})">${c.enabled ? '禁用' : '启用'}</button>
             <button class="danger" onclick="deleteCred('${esc(c.id)}')">删除</button>
           </div>
         </td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   }
 
   window.onStrategyChange = () => {
@@ -477,10 +549,56 @@
     reloadAll();
   };
 
+  function renderErrorLogs(items) {
+    const list = items || [];
+    const badge = document.getElementById('errCountBadge');
+    if (badge) badge.textContent = `${list.length} / 100`;
+    const tb = document.getElementById('errRows');
+    if (!tb) return;
+    if (!list.length) {
+      tb.innerHTML = '<tr><td colspan="6" class="muted">暂无错误或重路由记录</td></tr>';
+      return;
+    }
+    tb.innerHTML = list.map(e => {
+      const ts = e.timestamp ? new Date(e.timestamp).toLocaleString() : '-';
+      const stCls = e.http_status >= 500 ? 'err' : (e.http_status >= 400 ? 'warn' : 'info');
+      const rrTag = e.rerouted
+        ? `<span class="pill warn" title="${esc(e.rerouted_reason || '')}">重路由 ${esc(e.rerouted_from || '')} → ${esc(e.rerouted_to || '')}</span>`
+        : '';
+      return `
+      <tr>
+        <td class="mono muted">${esc(ts)}</td>
+        <td class="acct-cell" title="${esc(e.credential_label || e.credential_id || '')}">${esc(e.credential_label || e.credential_id || '-')}</td>
+        <td class="mono">${esc(e.model || '-')}</td>
+        <td><span class="pill ${stCls}">${Number(e.http_status || 0)}</span></td>
+        <td>
+          ${e.error_code ? `<span class="pill info">${esc(e.error_code)}</span>` : ''}
+          ${rrTag}
+        </td>
+        <td class="mono" style="max-width:340px;word-break:break-word">${esc(e.message || '')}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  window.loadErrorLogs = async () => {
+    try {
+      const res = await api('/errors');
+      renderErrorLogs(res.items || []);
+    } catch (e) { toast('读取错误日志失败: ' + e.message); }
+  };
+
+  window.clearErrorLogs = async () => {
+    try {
+      const res = await api('/errors', { method: 'DELETE' });
+      renderErrorLogs(res.items || []);
+      toast('错误日志已清空');
+    } catch (e) { toast('清空失败: ' + e.message); }
+  };
+
   window.reloadAll = async () => {
     try {
-      const [st, cfg, creds, mods] = await Promise.all([
-        api('/status'), api('/config'), api('/credentials'), api('/models')
+      const [st, cfg, creds, mods, errs] = await Promise.all([
+        api('/status'), api('/config'), api('/credentials'), api('/models'), api('/errors')
       ]);
       currentConfig = cfg || {};
       const strategyLabels = { 'round-robin': '轮询', 'fill-first': '优先用尽', 'least-used': '最少使用', 'random': '随机', 'pinned': '指定账号' };
@@ -494,6 +612,8 @@
 
       document.getElementById('cfgStrategy').value = cfg.scheduling_strategy || 'round-robin';
       onStrategyChange();
+      document.getElementById('cfgCooldown').value = cfg.cooldown_seconds != null ? cfg.cooldown_seconds : 60;
+      document.getElementById('cfgMaxInflight').value = cfg.max_inflight_per_account != null ? cfg.max_inflight_per_account : 0;
       document.getElementById('cfgEffort').value = cfg.default_effort || 'medium';
       document.getElementById('cfgTier').value = cfg.default_service_tier || '';
       document.getElementById('cfgSummary').checked = !!cfg.reasoning_summary;
@@ -506,6 +626,7 @@
       }
       renderCreds(creds.items || []);
       renderModels(mods.models || []);
+      renderErrorLogs(errs.items || []);
     } catch (e) {
       toast(e.message);
     }
@@ -591,9 +712,22 @@
   window.refreshCred = async (id) => {
     try {
       await api('/credentials/refresh?id=' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ id }) });
-      toast('Token 已刷新');
+      toast('Token 与参考额度已刷新');
       reloadAll();
     } catch (e) { toast('刷新失败: ' + e.message); }
+  };
+
+  window.fetchRateLimits = async (id) => {
+    const btn = !id ? document.getElementById('btnAllRateLimits') : null;
+    if (btn) btn.disabled = true;
+    try {
+      const qs = id ? ('?id=' + encodeURIComponent(id)) : '';
+      const res = await api('/credentials/rate-limits' + qs, { method: 'POST', body: JSON.stringify({ id: id || '' }) });
+      if (res.items) renderCreds(res.items);
+      const errMsg = (res.errors && res.errors.length) ? `（部分失败: ${res.errors.join('; ')}）` : '';
+      toast('Codex 参考额度窗口已刷新' + errMsg);
+    } catch (e) { toast('查询额度失败: ' + e.message); }
+    finally { if (btn) btn.disabled = false; }
   };
 
   window.setCredPriority = async (id, val) => {
@@ -607,14 +741,18 @@
 
   window.saveScheduling = async () => {
     try {
+      const cooldown = Math.max(0, parseInt(document.getElementById('cfgCooldown').value, 10) || 0);
+      const maxInflight = Math.max(0, parseInt(document.getElementById('cfgMaxInflight').value, 10) || 0);
       await api('/config', {
         method: 'PUT',
         body: JSON.stringify({
           scheduling_strategy: document.getElementById('cfgStrategy').value,
           pinned_credential_id: document.getElementById('cfgPinned').value,
+          cooldown_seconds: cooldown,
+          max_inflight_per_account: maxInflight,
         }),
       });
-      toast('多账号调度策略已保存');
+      toast('多账号调度与并发/冷却配置已保存');
       reloadAll();
     } catch (e) { toast('保存策略失败: ' + e.message); }
   };
@@ -681,8 +819,17 @@
           prompt: document.getElementById('testPrompt').value,
         }),
       });
+      const rl = res.rate_limits;
+      const rlSummary = rl
+        ? `\n[Codex 窗口(仅参考)] 5h: ${rl.primary ? Math.round(rl.primary.used_percent) + '%' : '-'} | 7d: ${rl.secondary ? Math.round(rl.secondary.used_percent) + '%' : '-'}${rl.credits && rl.credits.balance ? ' | Credits: ' + rl.credits.balance : ''}`
+        : '';
+      const rrLine = res.rerouted_to
+        ? `\n[模型重路由] ${res.rerouted_from || res.requested_model} -> ${res.rerouted_to}${res.rerouted_reason ? ' (' + res.rerouted_reason + ')' : ''}`
+        : '';
       out.textContent = [
         `账号: ${res.credential_label || res.credential_id || '-'}  |  模型: ${res.requested_model || res.model}  |  速度: ${res.service_tier || 'default'}  |  思考等级: ${res.effort}  |  耗时: ${res.latency_ms} ms`,
+        rrLine,
+        rlSummary,
         res.reasoning ? `\n[思考摘要]\n${res.reasoning}` : '',
         `\n[回复]\n${res.reply || '(空)'}`,
       ].join('');

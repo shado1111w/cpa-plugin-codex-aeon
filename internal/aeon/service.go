@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,10 +36,87 @@ type Service struct {
 	scheduler     *accountScheduler
 	oauth         *oauthManager
 	utls          *utlsClient
-	utlsStreamsMu sync.Mutex
-	utlsStreams   map[string]*utlsStreamHandle
-	modelSyncMu   sync.Mutex
-	lastModelSync time.Time
+	utlsStreamsMu     sync.Mutex
+	utlsStreams       map[string]*utlsStreamHandle
+	modelSyncMu       sync.Mutex
+	lastModelSync     time.Time
+	rateLimitsMu      sync.RWMutex
+	rateLimits        map[string]*AccountRateLimits
+	errorLogs         *errorLogBuffer
+	attachIdleTimeout time.Duration   // optional override for tests; 0 => defaultAttachIdleTimeout (120s)
+	addRetryDelays    []time.Duration // optional override for tests; nil => [300ms, 900ms]
+}
+
+const maxErrorLogEntries = 100
+
+type errorLogBuffer struct {
+	mu      sync.Mutex
+	entries []UpstreamErrorLog
+}
+
+func newErrorLogBuffer() *errorLogBuffer {
+	return &errorLogBuffer{}
+}
+
+func (b *errorLogBuffer) add(entry UpstreamErrorLog) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if entry.Timestamp == 0 {
+		entry.Timestamp = time.Now().UnixMilli()
+	}
+	b.entries = append(b.entries, entry)
+	if len(b.entries) > maxErrorLogEntries {
+		b.entries = append([]UpstreamErrorLog(nil), b.entries[len(b.entries)-maxErrorLogEntries:]...)
+	}
+}
+
+func (b *errorLogBuffer) listNewestFirst() []UpstreamErrorLog {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(b.entries)
+	out := make([]UpstreamErrorLog, n)
+	for i := 0; i < n; i++ {
+		out[i] = b.entries[n-1-i]
+	}
+	return out
+}
+
+func (b *errorLogBuffer) clear() {
+	b.mu.Lock()
+	b.entries = nil
+	b.mu.Unlock()
+}
+
+func (s *Service) recordErrorLog(cred Credential, model string, meta ExecMeta, err error) {
+	if s.errorLogs == nil || (err == nil && meta.ReroutedTo == "") {
+		return
+	}
+	entry := UpstreamErrorLog{
+		Timestamp:       time.Now().UnixMilli(),
+		CredentialID:    cred.ID,
+		CredentialLabel: firstNonEmpty(cred.Label, cred.Email, cred.ID),
+		Model:           model,
+		Rerouted:        meta.ReroutedTo != "",
+		ReroutedFrom:    meta.ReroutedFrom,
+		ReroutedTo:      meta.ReroutedTo,
+		ReroutedReason:  meta.ReroutedReason,
+	}
+	if err != nil {
+		if apiErr, ok := err.(*APIError); ok {
+			entry.HTTPStatus = apiErr.Status
+			entry.ErrorCode = apiErr.Code
+			entry.Message = truncateStr(redactSecrets(apiErr.Message, cred), 400)
+		} else {
+			entry.HTTPStatus = http.StatusBadGateway
+			entry.ErrorCode = "upstream_error"
+			entry.Message = truncateStr(redactSecrets(err.Error(), cred), 400)
+		}
+	} else {
+		entry.HTTPStatus = http.StatusOK
+		entry.ErrorCode = "model_rerouted"
+		entry.Message = fmt.Sprintf("model rerouted: %s -> %s (%s)", meta.ReroutedFrom, meta.ReroutedTo, firstNonEmpty(meta.ReroutedReason, "upstream"))
+	}
+	s.errorLogs.add(entry)
 }
 
 func NewService() *Service {
@@ -53,6 +131,8 @@ func NewService() *Service {
 		oauth:       newOAuthManager(),
 		utls:        newUTLSClient(),
 		utlsStreams: map[string]*utlsStreamHandle{},
+		rateLimits:  map[string]*AccountRateLimits{},
+		errorLogs:   newErrorLogBuffer(),
 	}
 }
 
@@ -175,6 +255,8 @@ func (s *Service) registration() any {
 				{"Name": "default_effort", "Type": "enum", "Default": "medium", "EnumValues": ValidEfforts, "Description": "全局默认思考努力程度"},
 				{"Name": "default_service_tier", "Type": "enum", "Default": "", "EnumValues": []string{"", "fast", "flex", "ultrafast"}, "Description": "默认速度档位"},
 				{"Name": "scheduling_strategy", "Type": "enum", "Default": StrategyRoundRobin, "EnumValues": ValidSchedulingStrategies, "Description": "多账号调度策略"},
+				{"Name": "cooldown_seconds", "Type": "number", "Default": 60, "Description": "429 或连续 503 账号冷却秒数（0 表示关闭）"},
+				{"Name": "max_inflight_per_account", "Type": "number", "Default": 0, "Description": "单凭据软并发上限（0 表示仅按最少活跃连接优先）"},
 			},
 		},
 		"capabilities": map[string]any{
@@ -272,6 +354,14 @@ func applyPluginConfigYAML(cfg *Config, raw []byte) {
 			cfg.SchedulingStrategy = val
 		case "pinned_credential_id", "pinned-credential-id":
 			cfg.PinnedCredentialID = val
+		case "cooldown_seconds", "cooldown-seconds":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				cfg.CooldownSeconds = intPtr(n)
+			}
+		case "max_inflight_per_account", "max-inflight-per-account":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				cfg.MaxInflightPerAccount = n
+			}
 		case "expose_speed_models", "expose-speed-models":
 			if b, err := strconv.ParseBool(val); err == nil {
 				cfg.ExposeSpeedModels = boolPtr(b)
@@ -556,8 +646,10 @@ func (s *Service) handleAuthParse(raw json.RawMessage) (any, error) {
 		return nil, fail(401, "invalid_auth", "Codex Aeon credential has no access_token, refresh_token, or session_token")
 	}
 	meta := ExtractTokenMeta(c.AccessToken, c.IDToken, c.AccountID)
-	if c.AccountID == "" {
+	if meta.AccountID != "" {
 		c.AccountID = meta.AccountID
+	} else if validUpstreamAccountID(c.AccountID) == "" {
+		c.AccountID = ""
 	}
 	if c.Email == "" {
 		c.Email = meta.Email
@@ -702,8 +794,10 @@ func (s *Service) upsertCredential(c Credential, callbackID string, force bool) 
 		return false, fail(400, "invalid_auth", "凭据缺少有效的 access_token")
 	}
 	meta := ExtractTokenMeta(c.AccessToken, c.IDToken, c.AccountID)
-	if c.AccountID == "" {
+	if meta.AccountID != "" {
 		c.AccountID = meta.AccountID
+	} else if validUpstreamAccountID(c.AccountID) == "" {
+		c.AccountID = ""
 	}
 	if c.Email == "" {
 		c.Email = meta.Email
@@ -861,19 +955,44 @@ func (s *Service) handleExecute(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	payload, err := s.ExecuteNonStream(cred, parsed, req.HostCallbackID)
+	s.scheduler.acquireInflight(cred.ID)
+	defer s.scheduler.releaseInflight(cred.ID)
+
+	payload, meta, err := s.ExecuteNonStreamWithMeta(cred, parsed, req.HostCallbackID)
 	if err != nil && isAuthExpiredErr(err) {
 		if refreshed, changed, rerr := s.ForceRefreshCredential(cred, req.HostCallbackID); rerr == nil && changed {
 			_ = s.persistCredential(refreshed, filename)
-			payload, err = s.ExecuteNonStream(refreshed, parsed, req.HostCallbackID)
+			payload, meta, err = s.ExecuteNonStreamWithMeta(refreshed, parsed, req.HostCallbackID)
 		}
 	}
 	if err != nil {
+		s.scheduler.recordError(cred.ID, err, s.getConfig().EffectiveCooldownSeconds())
+		s.recordErrorLog(cred, parsed.RequestedModel, meta, err)
 		return nil, err
 	}
+	s.scheduler.recordSuccess(cred.ID)
+	if meta.ReroutedTo != "" {
+		s.recordErrorLog(cred, parsed.RequestedModel, meta, nil)
+	}
+	headers := http.Header{"Content-Type": []string{"application/json; charset=utf-8"}}
+	var respMeta map[string]any
+	if meta.ReroutedTo != "" {
+		headers.Set("X-Codex-Rerouted-From", meta.ReroutedFrom)
+		headers.Set("X-Codex-Rerouted-To", meta.ReroutedTo)
+		if meta.ReroutedReason != "" {
+			headers.Set("X-Codex-Rerouted-Reason", meta.ReroutedReason)
+		}
+		respMeta = map[string]any{
+			"model_rerouted":  true,
+			"rerouted_from":   meta.ReroutedFrom,
+			"rerouted_to":     meta.ReroutedTo,
+			"rerouted_reason": meta.ReroutedReason,
+		}
+	}
 	return ExecutorResponse{
-		Payload: payload,
-		Headers: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+		Payload:  payload,
+		Headers:  headers,
+		Metadata: respMeta,
 	}, nil
 }
 
@@ -910,9 +1029,11 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 	}
 
 	// Run stream asynchronously after pre-flight validation; surface pre-first-chunk errors cleanly via ready chan.
+	s.scheduler.acquireInflight(cred.ID)
 	ready := make(chan error, 1)
 	go func() {
 		defer s.active.Done()
+		defer s.scheduler.releaseInflight(cred.ID)
 		started := false
 		emit := func(chunk []byte) error {
 			if !started {
@@ -924,11 +1045,20 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 				"payload":   chunk,
 			}, nil)
 		}
-		streamErr := s.StreamToHost(cred, parsed, req.HostCallbackID, emit)
+		streamMeta, streamErr := s.StreamToHostWithMeta(cred, parsed, req.HostCallbackID, emit)
 		if !started && streamErr != nil && isAuthExpiredErr(streamErr) {
 			if refreshed, changed, rerr := s.ForceRefreshCredential(cred, req.HostCallbackID); rerr == nil && changed {
 				_ = s.persistCredential(refreshed, filename)
-				streamErr = s.StreamToHost(refreshed, parsed, req.HostCallbackID, emit)
+				streamMeta, streamErr = s.StreamToHostWithMeta(refreshed, parsed, req.HostCallbackID, emit)
+			}
+		}
+		if streamErr != nil {
+			s.scheduler.recordError(cred.ID, streamErr, s.getConfig().EffectiveCooldownSeconds())
+			s.recordErrorLog(cred, parsed.RequestedModel, streamMeta, streamErr)
+		} else {
+			s.scheduler.recordSuccess(cred.ID)
+			if streamMeta.ReroutedTo != "" {
+				s.recordErrorLog(cred, parsed.RequestedModel, streamMeta, nil)
 			}
 		}
 		if !started {
