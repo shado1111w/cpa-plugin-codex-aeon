@@ -833,4 +833,86 @@ func TestUpstreamParity64MiBNDJSONNotIdleTimeoutsAndGPTImage2(t *testing.T) {
 			t.Fatalf("expected modalities:[image] to trigger image instructions, got %+v", parsedMod)
 		}
 	})
+
+	// 5. Downstream client disconnect ("stream N is not open") interrupts cloud turn but does NOT pollute upstream error logs.
+	t.Run("downstream_stream_not_open_not_logged_as_upstream_502", func(t *testing.T) {
+		fh := newFakeHost()
+		interruptCh := make(chan bool, 1)
+		fh.httpDo = func(_, _ string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+			var rpc struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(body, &rpc)
+			switch rpc.Method {
+			case RPCPrewarm:
+				return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"thread": map[string]any{"id": "thr-disc"}})}, nil
+			case RPCAddUserMessage:
+				return hostHTTPResponse{StatusCode: 200, Body: mustJSON(map[string]any{"admissionOutcome": "ADMISSION_OUTCOME_STARTED", "turn": map[string]any{"id": "turn-disc"}})}, nil
+			case RPCInterruptTurn:
+				select {
+				case interruptCh <- true:
+				default:
+				}
+				return hostHTTPResponse{StatusCode: 200, Body: []byte(`{}`)}, nil
+			}
+			return hostHTTPResponse{StatusCode: 404}, nil
+		}
+		fh.streamOpen = func(_, _ string, _ http.Header, _ []byte) (string, [][]byte, error) {
+			lines := []string{
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn-disc", "itemId": "m1", "delta": "hello"}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"itemAgentMessageDelta": map[string]any{"params": map[string]any{"turnId": "turn-disc", "itemId": "m1", "delta": " world"}}}}})),
+				string(mustJSON(map[string]any{"result": map[string]any{"notification": map[string]any{"turnCompleted": map[string]any{"params": map[string]any{"turn": map[string]any{"id": "turn-disc", "status": "TURN_STATUS_COMPLETED"}}}}}})),
+			}
+			return "st-disc", [][]byte{[]byte(strings.Join(lines, "\n") + "\n")}, nil
+		}
+
+		// Wrap fakeHost to return "stream 8 is not open" on the 2nd host.stream.emit call (simulating client disconnect mid-stream).
+		var emitCount int
+		var emitMu sync.Mutex
+		wrappedHost := func(method string, in, out any) error {
+			if method == "host.stream.emit" {
+				emitMu.Lock()
+				emitCount++
+				n := emitCount
+				emitMu.Unlock()
+				if n >= 2 {
+					return fmt.Errorf("stream 8 is not open")
+				}
+			}
+			return fh.call(method, in, out)
+		}
+
+		svc, cred := setupTestServiceWithCred(t, fh, "")
+		svc.SetHost(wrappedHost)
+
+		_, err := svc.Handle("executor.execute_stream", mustJSON(ExecutorRequest{
+			AuthID: cred.ID, AuthProvider: ProviderID, Model: "gpt-6.3-astra", Format: "claude", Stream: true, StreamID: "8",
+			Payload:     mustJSON(map[string]any{"model": "gpt-6.3-astra", "stream": true, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}),
+			StorageJSON: mustJSON(cred),
+		}))
+		if err != nil {
+			t.Fatalf("unexpected pre-flight error: %v", err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			fh.mu.Lock()
+			_, closed := fh.closed["8"]
+			fh.mu.Unlock()
+			if closed {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		select {
+		case <-interruptCh:
+		case <-time.After(time.Second):
+			t.Fatalf("expected InterruptTurn when downstream stream closes")
+		}
+		if logs := svc.errorLogs.listNewestFirst(); len(logs) != 0 {
+			t.Fatalf("downstream disconnect must NOT pollute upstream error logs, got %+v", logs)
+		}
+		if inf := svc.scheduler.inflightOf(cred.ID); inf != 0 {
+			t.Fatalf("expected inflight released back to 0, got %d", inf)
+		}
+	})
 }

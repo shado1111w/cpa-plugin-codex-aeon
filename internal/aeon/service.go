@@ -90,7 +90,26 @@ func (b *errorLogBuffer) clear() {
 	b.mu.Unlock()
 }
 
+func isDownstreamStreamClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apiErr, ok := err.(*APIError); ok && apiErr.Code == "client_disconnected" {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "is not open") ||
+		strings.Contains(low, "stream closed") ||
+		strings.Contains(low, "stream is closed") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "context canceled")
+}
+
 func (s *Service) recordErrorLog(cred Credential, model string, meta ExecMeta, err error) {
+	if isDownstreamStreamClosedErr(err) {
+		err = nil
+	}
 	if s.errorLogs == nil || (err == nil && meta.ReroutedTo == "") {
 		return
 	}
@@ -1047,10 +1066,16 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 				started = true
 				ready <- nil
 			}
-			return s.call("host.stream.emit", map[string]any{
+			if err := s.call("host.stream.emit", map[string]any{
 				"stream_id": req.StreamID,
 				"payload":   chunk,
-			}, nil)
+			}, nil); err != nil {
+				if isDownstreamStreamClosedErr(err) {
+					return fail(499, "client_disconnected", err.Error())
+				}
+				return err
+			}
+			return nil
 		}
 		streamMeta, streamErr := s.StreamToHostWithMeta(cred, parsed, req.HostCallbackID, emit)
 		if !started && streamErr != nil && isAuthExpiredErr(streamErr) {
@@ -1059,11 +1084,13 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 				streamMeta, streamErr = s.StreamToHostWithMeta(refreshed, parsed, req.HostCallbackID, emit)
 			}
 		}
-		if streamErr != nil {
+		if streamErr != nil && !isDownstreamStreamClosedErr(streamErr) {
 			s.scheduler.recordError(cred.ID, streamErr, s.getConfig().EffectiveCooldownSeconds())
 			s.recordErrorLog(cred, parsed.RequestedModel, streamMeta, streamErr)
 		} else {
-			s.scheduler.recordSuccess(cred.ID)
+			if streamErr == nil {
+				s.scheduler.recordSuccess(cred.ID)
+			}
 			if streamMeta.ReroutedTo != "" {
 				s.recordErrorLog(cred, parsed.RequestedModel, streamMeta, nil)
 			}
@@ -1077,7 +1104,7 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 			return
 		}
 		closePayload := map[string]any{"stream_id": req.StreamID}
-		if streamErr != nil {
+		if streamErr != nil && !isDownstreamStreamClosedErr(streamErr) {
 			closePayload["error"] = streamErr.Error()
 		}
 		_ = s.call("host.stream.close", closePayload, nil)

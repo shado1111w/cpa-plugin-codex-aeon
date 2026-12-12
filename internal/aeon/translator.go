@@ -2499,7 +2499,7 @@ func (s *Service) StreamToHostWithMeta(cred Credential, parsed ParsedRequest, ca
 		if apiErr, ok := err.(*APIError); ok && apiErr.Code != "" {
 			errCode = apiErr.Code
 		}
-		if openedEnvelope && parsed.Protocol == "openai-response" {
+		if openedEnvelope && parsed.Protocol == "openai-response" && !isDownstreamStreamClosedErr(err) {
 			failedResp := buildResponsesObject(respID, createdAt, effectiveModel, parsed.Effort, appliedTier, parsed.PreviousResponseID, "failed", textBuf.String(), reasoningBuf.String(), toolCalls, generatedImages, msgItemID, reasoningItemID, usage)
 			failedResp["error"] = map[string]any{"code": errCode, "message": err.Error()}
 			_ = emit(sseFrame("response.failed", map[string]any{"type": "response.failed", "sequence_number": seq, "response": failedResp}))
