@@ -13,6 +13,7 @@ import (
 const (
 	defaultBaseInstructions     = "You are a helpful AI assistant. Follow the user's instructions directly and concisely."
 	defaultNoToolsDevHint       = "This is a text-only session with no tools, shell, or local workspace. Never call any built-in tools (such as exec, apply_patch, or wait_for_environment), never narrate workspace or file-write failures, and respond directly with the requested content."
+	defaultImageGenInstructions = "This request must produce an image. Call the platform's built-in image generation tool now, using the user's prompt verbatim — do not rewrite, expand, translate, or embellish it. Do not answer with a description, do not use exec or the code interpreter, and do not write code that calls an image tool."
 	defaultToolBaseInstructions = "You are a helpful AI assistant. Use the provided tools directly whenever the user's request requires reading, writing, searching, or executing actions."
 	maxAccumulatedTextBytes     = 4 * 1024 * 1024
 )
@@ -38,6 +39,8 @@ type ParsedRequest struct {
 	Protocol               string // "openai", "openai-response", "claude"
 	RequestedModel         string
 	Model                  string
+	UpstreamModel          string
+	WantsImage             bool
 	Effort                 string
 	ServiceTier            string
 	Stream                 bool
@@ -700,6 +703,28 @@ func normalizeDynamicTools(rawTools any, toolChoice any) (dynamicTools []map[str
 	return dynamicTools, toolRegistry, bridgeInstructions, toolChoiceHint
 }
 
+func requestWantsImage(body map[string]any, baseModel string) bool {
+	if IsVirtualImageModel(baseModel) {
+		return true
+	}
+	if mods, ok := body["modalities"].([]any); ok {
+		for _, m := range mods {
+			if strings.Contains(strings.ToLower(asString(m)), "image") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitInstructionsWithImage(sysParts, devParts []string, hasTools, wantsImage bool, toolChoiceHint string) (baseInstr, devInstr string) {
+	if wantsImage {
+		devParts = append(append([]string(nil), devParts...), defaultImageGenInstructions)
+		return splitInstructions(sysParts, devParts, true, toolChoiceHint)
+	}
+	return splitInstructions(sysParts, devParts, hasTools, toolChoiceHint)
+}
+
 func splitInstructions(sysParts, devParts []string, hasTools bool, toolChoiceHint string) (baseInstr, devInstr string) {
 	var cleanSys, cleanDev []string
 	for _, s := range sysParts {
@@ -1097,7 +1122,9 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 		}
 	}
 
-	baseInstr, devInstr := splitInstructions(sysParts, devParts, len(dynamicTools) > 0, hint)
+	wantsImage := requestWantsImage(body, model)
+	upstreamModel := ResolveUpstreamModel(model)
+	baseInstr, devInstr := splitInstructionsWithImage(sysParts, devParts, len(dynamicTools) > 0, wantsImage, hint)
 	var outSchema map[string]any
 	if fmtObj := asMap(asMap(body["text"])["format"]); fmtObj != nil && asString(fmtObj["type"]) == "json_schema" {
 		outSchema = asMap(fmtObj["schema"])
@@ -1107,7 +1134,7 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 		reasoningSummary = false
 	}
 
-	cfgFP := computeConfigFingerprint(model, serviceTier, baseInstr, devInstr, dynamicTools)
+	cfgFP := computeConfigFingerprint(upstreamModel, serviceTier, baseInstr, devInstr, dynamicTools)
 	prefixHash, latestItems, filtered := computeTurnChainInfo(turns, cfgFP, len(toolResults) > 0)
 	if prevID != "" {
 		prefixHash = ""
@@ -1123,6 +1150,8 @@ func parseResponsesBody(body map[string]any, rawModel, model, effort, serviceTie
 		Protocol:               "openai-response",
 		RequestedModel:         rawModel,
 		Model:                  model,
+		UpstreamModel:          upstreamModel,
+		WantsImage:             wantsImage,
 		Effort:                 effort,
 		ServiceTier:            serviceTier,
 		Stream:                 stream,
@@ -1228,19 +1257,23 @@ func parseChatBody(body map[string]any, rawModel, model, effort, serviceTier str
 		devParts = append(devParts, bridgeInstr)
 	}
 
-	baseInstr, devInstr := splitInstructions(sysParts, devParts, len(dynamicTools) > 0, hint)
+	wantsImage := requestWantsImage(body, model)
+	upstreamModel := ResolveUpstreamModel(model)
+	baseInstr, devInstr := splitInstructionsWithImage(sysParts, devParts, len(dynamicTools) > 0, wantsImage, hint)
 	var outSchema map[string]any
 	if rf := asMap(body["response_format"]); rf != nil && asString(rf["type"]) == "json_schema" {
 		outSchema = asMap(asMap(rf["json_schema"])["schema"])
 	}
 
-	cfgFP := computeConfigFingerprint(model, serviceTier, baseInstr, devInstr, dynamicTools)
+	cfgFP := computeConfigFingerprint(upstreamModel, serviceTier, baseInstr, devInstr, dynamicTools)
 	prefixHash, latestItems, filtered := computeTurnChainInfo(turns, cfgFP, len(toolResults) > 0)
 
 	return ParsedRequest{
 		Protocol:               "openai",
 		RequestedModel:         rawModel,
 		Model:                  model,
+		UpstreamModel:          upstreamModel,
+		WantsImage:             wantsImage,
 		Effort:                 effort,
 		ServiceTier:            serviceTier,
 		Stream:                 stream,
@@ -1337,13 +1370,17 @@ func parseClaudeBody(body map[string]any, rawModel, model, effort, serviceTier s
 		sysParts = append(sysParts, bridgeInstr)
 	}
 
-	baseInstr, devInstr := splitInstructions(sysParts, nil, len(dynamicTools) > 0, hint)
-	cfgFP := computeConfigFingerprint(model, serviceTier, baseInstr, devInstr, dynamicTools)
+	wantsImage := requestWantsImage(body, model)
+	upstreamModel := ResolveUpstreamModel(model)
+	baseInstr, devInstr := splitInstructionsWithImage(sysParts, nil, len(dynamicTools) > 0, wantsImage, hint)
+	cfgFP := computeConfigFingerprint(upstreamModel, serviceTier, baseInstr, devInstr, dynamicTools)
 	prefixHash, latestItems, filtered := computeTurnChainInfo(turns, cfgFP, len(toolResults) > 0)
 	return ParsedRequest{
 		Protocol:               "claude",
 		RequestedModel:         rawModel,
 		Model:                  model,
+		UpstreamModel:          upstreamModel,
+		WantsImage:             wantsImage,
 		Effort:                 effort,
 		ServiceTier:            serviceTier,
 		Stream:                 stream,
@@ -1613,9 +1650,10 @@ func (s *Service) ExecuteNonStreamWithMeta(cred Credential, parsed ParsedRequest
 	var turnAPIErr *APIError
 	var meta ExecMeta
 
+	upstreamModel := firstNonEmpty(parsed.UpstreamModel, ResolveUpstreamModel(parsed.Model))
 	opts := AeonExecOptions{
 		CallbackID:             callbackID,
-		Model:                  parsed.Model,
+		Model:                  upstreamModel,
 		Effort:                 parsed.Effort,
 		ServiceTier:            parsed.ServiceTier,
 		InputItems:             parsed.InputItems,
@@ -1678,7 +1716,7 @@ func (s *Service) ExecuteNonStreamWithMeta(cred Credential, parsed ParsedRequest
 			if ev.Usage != nil {
 				usage = ev.Usage
 			}
-			if ev.EffectiveModel != "" {
+			if ev.EffectiveModel != "" && ev.EffectiveModel != upstreamModel {
 				effectiveModel = ev.EffectiveModel
 			}
 			if ev.TurnID != "" {
@@ -2123,9 +2161,10 @@ func (s *Service) StreamToHostWithMeta(cred Credential, parsed ParsedRequest, ca
 		}
 	}
 
+	upstreamModel := firstNonEmpty(parsed.UpstreamModel, ResolveUpstreamModel(parsed.Model))
 	opts := AeonExecOptions{
 		CallbackID:             callbackID,
-		Model:                  parsed.Model,
+		Model:                  upstreamModel,
 		Effort:                 parsed.Effort,
 		ServiceTier:            parsed.ServiceTier,
 		InputItems:             parsed.InputItems,
@@ -2434,7 +2473,7 @@ func (s *Service) StreamToHostWithMeta(cred Credential, parsed ParsedRequest, ca
 			if ev.Usage != nil {
 				usage = ev.Usage
 			}
-			if ev.EffectiveModel != "" {
+			if ev.EffectiveModel != "" && ev.EffectiveModel != upstreamModel {
 				effectiveModel = ev.EffectiveModel
 			}
 			if ev.TurnID != "" {

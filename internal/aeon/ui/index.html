@@ -506,7 +506,7 @@
     for (const m of currentModels) {
       if (!m.enabled) continue;
       testOpts.push(m.id);
-      if (speedOn) {
+      if (speedOn && !m.image_output) {
         testOpts.push(m.id + '-fast');
         testOpts.push(m.id + '-ultrafast');
       }

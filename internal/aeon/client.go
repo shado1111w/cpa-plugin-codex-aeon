@@ -20,14 +20,24 @@ import (
 )
 
 const (
+	asbUnaryRPCTimeout       = 150 * time.Second
+	asbListModelsTimeout     = 10 * time.Second
+	asbListModelsMaxBytes    = 1 * 1024 * 1024 // 1 MiB cap for DiscoveryService/ListModels
+	asbAttachOpenTimeout     = 30 * time.Second
 	defaultAttachIdleTimeout = 120 * time.Second
-	maxAddUserMessageBytes   = 4*1024*1024 - 256*1024 // 3.75 MiB forwarding ceiling (4 MiB minus 256 KiB envelope headroom)
+	maxAttachNDJSONLineBytes = 64 * 1024 * 1024 // 64 MiB per NDJSON line (multi-MB base64 PNG envelopes)
+	maxAddUserMessageBytes   = 4*1024*1024 - 256*1024
 )
 
 var (
 	errStreamIdleTimeout = errors.New("ASB Attach stream idle read timeout")
 	defaultAddRetryDelay = []time.Duration{300 * time.Millisecond, 900 * time.Millisecond}
 )
+
+type asbRPCOptions struct {
+	Timeout      time.Duration
+	MaxBodyBytes int
+}
 
 type hostHTTPResponse struct {
 	StatusCode int         `json:"StatusCode"`
@@ -61,10 +71,17 @@ func (s *Service) hostHTTPDo(callbackID, method, rawURL string, headers http.Hea
 }
 
 func (s *Service) hostHTTPDoWithProxy(callbackID, method, rawURL string, headers http.Header, body []byte, proxyURL string) (hostHTTPResponse, error) {
+	return s.hostHTTPDoWithOptions(callbackID, method, rawURL, headers, body, proxyURL, 0, 0)
+}
+
+func (s *Service) hostHTTPDoWithOptions(callbackID, method, rawURL string, headers http.Header, body []byte, proxyURL string, timeout time.Duration, maxBytes int) (hostHTTPResponse, error) {
 	if s.getConfig().DirectUTLSEnabled() && s.utls != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), s.httpTimeout())
+		if timeout <= 0 {
+			timeout = s.httpTimeout()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		return s.utls.doUnary(ctx, method, rawURL, headers, body, proxyURL)
+		return s.utls.doUnaryWithLimit(ctx, method, rawURL, headers, body, proxyURL, maxBytes)
 	}
 	req := map[string]any{
 		"method":  method,
@@ -79,6 +96,9 @@ func (s *Service) hostHTTPDoWithProxy(callbackID, method, rawURL string, headers
 	if err := s.call("host.http.do", req, &resp); err != nil {
 		return hostHTTPResponse{}, err
 	}
+	if maxBytes > 0 && len(resp.Body) > maxBytes {
+		return hostHTTPResponse{}, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, maxBytes)
+	}
 	return resp, nil
 }
 
@@ -86,12 +106,59 @@ func (s *Service) hostHTTPDoStream(callbackID, method, rawURL string, headers ht
 	return s.hostHTTPDoStreamWithProxy(callbackID, method, rawURL, headers, body, "")
 }
 
+func (s *Service) attachOpenTimeoutDuration() time.Duration {
+	s.mu.RLock()
+	d := s.attachOpenTimeout
+	s.mu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return asbAttachOpenTimeout
+}
+
+func (s *Service) unaryRPCTimeoutDuration(explicit time.Duration) time.Duration {
+	if explicit > 0 {
+		return explicit
+	}
+	s.mu.RLock()
+	override := s.unaryRPCTimeout
+	s.mu.RUnlock()
+	if override > 0 {
+		return override
+	}
+	t := s.httpTimeout()
+	if t <= 0 || t > asbUnaryRPCTimeout {
+		return asbUnaryRPCTimeout
+	}
+	return t
+}
+
 func (s *Service) hostHTTPDoStreamWithProxy(callbackID, method, rawURL string, headers http.Header, body []byte, proxyURL string) (hostHTTPStreamOpen, error) {
 	if s.getConfig().DirectUTLSEnabled() && s.utls != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), s.httpTimeout())
+		openTimeout := s.attachOpenTimeoutDuration()
+		var openTimedOut atomic.Bool
+		var openTimer *time.Timer
+		if openTimeout > 0 {
+			openTimer = time.AfterFunc(openTimeout, func() {
+				openTimedOut.Store(true)
+				cancel()
+			})
+		}
 		status, hdrs, handle, err := s.utls.openStream(ctx, method, rawURL, headers, body, proxyURL)
+		if openTimer != nil {
+			openTimer.Stop()
+		}
 		if err != nil {
 			cancel()
+			if openTimedOut.Load() {
+				return hostHTTPStreamOpen{}, &APIError{
+					Status:    http.StatusGatewayTimeout,
+					Code:      "deadline_exceeded",
+					Message:   fmt.Sprintf("ASB ThreadService/Attach open timed out after %s", openTimeout),
+					Retryable: true,
+				}
+			}
 			return hostHTTPStreamOpen{}, err
 		}
 		origCancel := handle.cancel
@@ -252,6 +319,10 @@ func (s *Service) asbGrpcURL() string {
 
 // CallASBUnary sends one unary JSON-gRPC request to Codex Cloud App Server Backend.
 func (s *Service) CallASBUnary(callbackID, method string, request any, cred Credential) (map[string]any, error) {
+	return s.CallASBUnaryWithOptions(callbackID, method, request, cred, asbRPCOptions{})
+}
+
+func (s *Service) CallASBUnaryWithOptions(callbackID, method string, request any, cred Credential, rpcOpts asbRPCOptions) (map[string]any, error) {
 	if cred.AccessToken == "" {
 		return nil, fail(401, "auth_expired", "Codex Aeon is not signed in (missing access_token)")
 	}
@@ -262,9 +333,26 @@ func (s *Service) CallASBUnary(callbackID, method string, request any, cred Cred
 		"method":  method,
 		"request": request,
 	})
-	resp, err := s.hostHTTPDoWithProxy(callbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/json"), payload, cred.ProxyURL)
+	timeout := s.unaryRPCTimeoutDuration(rpcOpts.Timeout)
+	resp, err := s.hostHTTPDoWithOptions(callbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/json"), payload, cred.ProxyURL, timeout, rpcOpts.MaxBodyBytes)
 	if err != nil {
-		return nil, fail(502, "transient_transport", fmt.Sprintf("ASB %s transport error: %v", method, err))
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, &APIError{
+				Status:    http.StatusGatewayTimeout,
+				Code:      "deadline_exceeded",
+				Message:   fmt.Sprintf("ASB %s timed out after %s", method, timeout),
+				Retryable: true,
+			}
+		}
+		if errors.Is(err, errResponseTooLarge) {
+			return nil, fail(http.StatusBadGateway, "upstream_error", fmt.Sprintf("ASB %s %v", method, err))
+		}
+		return nil, &APIError{
+			Status:    http.StatusBadGateway,
+			Code:      "transient_transport",
+			Message:   fmt.Sprintf("ASB %s transport error: %v", method, err),
+			Retryable: true,
+		}
 	}
 	var parsed map[string]any
 	if len(resp.Body) > 0 {
@@ -1115,9 +1203,19 @@ func (s *Service) ReadAccountRateLimits(cred Credential, callbackID string) (*Ac
 	return out, nil
 }
 
-// ListLiveModels queries Codex Cloud DiscoveryService/ListModels for the live model catalog.
+// ListLiveModels queries Codex Cloud DiscoveryService/ListModels for the live model catalog
+// using a fast-fail 10s timeout and 1 MiB response body cap.
 func (s *Service) ListLiveModels(cred Credential, callbackID string) ([]ModelConfig, error) {
-	res, err := s.CallASBUnary(callbackID, RPCListModels, map[string]any{"limit": 100}, cred)
+	s.mu.RLock()
+	listTimeout := s.listModelsTimeout
+	s.mu.RUnlock()
+	if listTimeout <= 0 {
+		listTimeout = asbListModelsTimeout
+	}
+	res, err := s.CallASBUnaryWithOptions(callbackID, RPCListModels, map[string]any{"limit": 100}, cred, asbRPCOptions{
+		Timeout:      listTimeout,
+		MaxBodyBytes: asbListModelsMaxBytes,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1256,7 +1354,12 @@ func isThreadBusyError(err error) bool {
 	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "thread_busy") ||
 		strings.Contains(low, "thread is busy") ||
-		strings.Contains(low, "already has an active turn")
+		strings.Contains(low, "already has an active turn") ||
+		strings.Contains(low, "notidle") ||
+		strings.Contains(low, "not idle") ||
+		strings.Contains(low, "not_idle") ||
+		strings.Contains(low, "start-if-idle") ||
+		strings.Contains(low, "start_if_idle")
 }
 
 func isTransientAddUserMessageError(err error) bool {
@@ -1531,7 +1634,15 @@ func (s *Service) ExecuteAeonTurn(cred Credential, opts AeonExecOptions, onEvent
 		})
 		attachOpen, err := s.hostHTTPDoStreamWithProxy(opts.CallbackID, http.MethodPost, s.asbGrpcURL(), buildASBHeaders(cred, "application/x-ndjson"), attachBody, cred.ProxyURL)
 		if err != nil {
-			return false, false, fail(502, "transient_transport", "ASB ThreadService/Attach failed: "+err.Error())
+			if apiErr, ok := err.(*APIError); ok {
+				return false, false, apiErr
+			}
+			return false, false, &APIError{
+				Status:    http.StatusBadGateway,
+				Code:      "transient_transport",
+				Message:   "ASB ThreadService/Attach failed: " + err.Error(),
+				Retryable: true,
+			}
 		}
 		defer s.hostHTTPStreamClose(attachOpen.StreamID)
 
@@ -1886,7 +1997,7 @@ func (s *Service) pumpAttachNDJSON(
 	lastCommentaryText := ""
 
 	var buf bytes.Buffer
-	const maxLineBytes = 4 * 1024 * 1024
+	const maxLineBytes = maxAttachNDJSONLineBytes
 
 	// Track active streamID so settle timer and cleanup always target the latest Attach stream.
 	var settleTimer *time.Timer
@@ -2280,19 +2391,20 @@ func (s *Service) pumpAttachNDJSON(
 
 	for {
 		lastStreamErr = ""
+		idleExpired := false
 		for {
 			chunk, readErr := s.readStreamWithIdleTimeout(curStreamID, idleTimeout)
 			if len(chunk.Payload) > 0 {
 				buf.Write(chunk.Payload)
-				if buf.Len() > maxLineBytes {
-					s.interruptTurnBestEffort(cred, threadID, turnID)
-					return false, fail(502, "upstream_error", "ASB NDJSON line exceeded limit")
-				}
 				for {
 					b := buf.Bytes()
 					nl := bytes.IndexByte(b, '\n')
 					if nl < 0 {
 						break
+					}
+					if nl > maxLineBytes {
+						s.interruptTurnBestEffort(cred, threadID, turnID)
+						return false, fail(502, "upstream_error", fmt.Sprintf("ASB NDJSON line exceeded %d bytes", maxLineBytes))
 					}
 					line := append([]byte(nil), b[:nl]...)
 					buf.Next(nl + 1)
@@ -2304,6 +2416,11 @@ func (s *Service) pumpAttachNDJSON(
 						return false, nil
 					}
 				}
+				// Enforce per-line memory bound only on the remaining incomplete line after draining complete lines.
+				if buf.Len() > maxLineBytes {
+					s.interruptTurnBestEffort(cred, threadID, turnID)
+					return false, fail(502, "upstream_error", fmt.Sprintf("ASB NDJSON line exceeded %d bytes", maxLineBytes))
+				}
 			}
 
 			settleMu.Lock()
@@ -2314,6 +2431,9 @@ func (s *Service) pumpAttachNDJSON(
 				if isParked && len(collectedToolCalls) > 0 && !completed {
 					break
 				}
+				if errors.Is(readErr, errStreamIdleTimeout) {
+					idleExpired = true
+				}
 				if readErr != nil {
 					lastStreamErr = readErr.Error()
 				} else {
@@ -2323,6 +2443,10 @@ func (s *Service) pumpAttachNDJSON(
 			}
 			if chunk.Done {
 				if tail := bytes.TrimSpace(buf.Bytes()); len(tail) > 0 {
+					if len(tail) > maxLineBytes {
+						s.interruptTurnBestEffort(cred, threadID, turnID)
+						return false, fail(502, "upstream_error", fmt.Sprintf("ASB NDJSON line exceeded %d bytes", maxLineBytes))
+					}
 					if done, perr := processLine(tail); perr != nil {
 						return false, perr
 					} else if done {
@@ -2362,6 +2486,17 @@ func (s *Service) pumpAttachNDJSON(
 
 		if completed {
 			return false, nil
+		}
+
+		// Idle read timeout (120s silence): clean up cloud turn and fail with 504 stream_lost.
+		if idleExpired {
+			s.interruptTurnBestEffort(cred, threadID, turnID)
+			return false, &APIError{
+				Status:    http.StatusGatewayTimeout,
+				Code:      "stream_lost",
+				Message:   "ASB Attach stream went silent before turnCompleted: " + lastStreamErr,
+				Retryable: !hasVisibleOutput,
+			}
 		}
 
 		// Stream ended before turnCompleted without parked tool calls:

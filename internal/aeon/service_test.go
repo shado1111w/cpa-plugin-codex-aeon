@@ -562,12 +562,12 @@ func TestClaudeProtocolAndDynamicToolCallContinuation(t *testing.T) {
 }
 
 func TestDynamicModelsAndEffortCeilingClamping(t *testing.T) {
-	// 1. Empty model list falls back to built-in 8 models.
+	// 1. Empty model list falls back to built-in catalog (8 text models + 1 virtual image model).
 	emptyCfg := DefaultConfig()
 	emptyCfg.Models = nil
 	emptyCfg.Normalize()
-	if len(emptyCfg.Models) != 8 {
-		t.Fatalf("expected 8 fallback models when empty, got %d", len(emptyCfg.Models))
+	if len(emptyCfg.Models) != len(DefaultModels()) {
+		t.Fatalf("expected %d fallback models when empty, got %d", len(DefaultModels()), len(emptyCfg.Models))
 	}
 
 	// 2. Saved/discovered custom models are preserved and efforts clamped to max_effort ceiling.
@@ -682,9 +682,9 @@ func TestDynamicModelsAndEffortCeilingClamping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only gpt-6.3-nova is enabled (gpt-6.2-sol preserved disabled=true, hidden-internal skipped) -> 3 entries (base + -fast + -ultrafast).
+	// Only gpt-6.3-nova (+ -fast/-ultrafast) and virtual gpt-image-2 are enabled (gpt-6.2-sol preserved disabled=true, hidden-internal skipped).
 	pubModels := regAny.(map[string]any)["Models"].([]map[string]any)
-	if len(pubModels) != 3 || pubModels[0]["ID"] != "gpt-6.3-nova" {
+	if len(pubModels) != 4 || pubModels[0]["ID"] != "gpt-6.3-nova" || pubModels[3]["ID"] != "gpt-image-2" {
 		t.Fatalf("unexpected published models after live sync: %+v", pubModels)
 	}
 	afterCfg := svc.getConfig()
@@ -1027,8 +1027,8 @@ func TestFastAndUltraFastModelVariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	models := regAny.(map[string]any)["Models"].([]map[string]any)
-	if len(models) != 24 {
-		t.Fatalf("expected 24 published models (8 base + -fast + -ultrafast), got %d", len(models))
+	if len(models) != 25 {
+		t.Fatalf("expected 25 published models (8 text * 3 speed variants + 1 virtual gpt-image-2), got %d", len(models))
 	}
 	hasFast, hasUltraFast := false, false
 	for _, m := range models {
@@ -1070,8 +1070,8 @@ func TestFastAndUltraFastModelVariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(regAny2.(map[string]any)["Models"].([]map[string]any)); got != 8 {
-		t.Fatalf("expected 8 models when expose_speed_models=false, got %d", got)
+	if got := len(regAny2.(map[string]any)["Models"].([]map[string]any)); got != len(DefaultModels()) {
+		t.Fatalf("expected %d models when expose_speed_models=false, got %d", len(DefaultModels()), got)
 	}
 }
 

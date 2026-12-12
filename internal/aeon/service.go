@@ -44,6 +44,9 @@ type Service struct {
 	rateLimits        map[string]*AccountRateLimits
 	errorLogs         *errorLogBuffer
 	attachIdleTimeout time.Duration   // optional override for tests; 0 => defaultAttachIdleTimeout (120s)
+	attachOpenTimeout time.Duration   // optional override for tests; 0 => asbAttachOpenTimeout (30s)
+	unaryRPCTimeout   time.Duration   // optional override for tests; 0 => asbUnaryRPCTimeout (150s)
+	listModelsTimeout time.Duration   // optional override for tests; 0 => asbListModelsTimeout (10s)
 	addRetryDelays    []time.Duration // optional override for tests; nil => [300ms, 900ms]
 }
 
@@ -486,7 +489,7 @@ func (s *Service) modelRegistration() any {
 		capHint *= 3
 	}
 	models := make([]map[string]any, 0, capHint)
-	addEntry := func(m ModelConfig, id, displayName, desc string, inMods, efforts []string) {
+	addEntry := func(m ModelConfig, id, displayName, desc string, inMods, outMods, efforts []string) {
 		models = append(models, map[string]any{
 			"ID":                         id,
 			"Object":                     "model",
@@ -501,7 +504,7 @@ func (s *Service) modelRegistration() any {
 			"MaxCompletionTokens":        m.MaxOutput,
 			"SupportedGenerationMethods": []string{"chat", "responses", "messages"},
 			"SupportedInputModalities":   inMods,
-			"SupportedOutputModalities":  []string{"text"},
+			"SupportedOutputModalities":  outMods,
 			"SupportedParameters":        []string{"tools", "tool_choice", "reasoning_effort", "reasoning", "service_tier"},
 			"Thinking": map[string]any{
 				"Min":            0,
@@ -521,11 +524,15 @@ func (s *Service) modelRegistration() any {
 		if m.Image {
 			inMods = append(inMods, "image")
 		}
+		outMods := []string{"text"}
+		if m.ImageOutput {
+			outMods = []string{"image"}
+		}
 		efforts := m.EffectiveEfforts()
-		addEntry(m, m.ID, DisplayPrefix+m.DisplayName, m.Description, inMods, efforts)
-		if speedEnabled {
-			addEntry(m, m.ID+"-fast", DisplayPrefix+m.DisplayName+" (Fast)", "Fast mode for "+m.DisplayName, inMods, efforts)
-			addEntry(m, m.ID+"-ultrafast", DisplayPrefix+m.DisplayName+" (UltraFast)", "UltraFast mode for "+m.DisplayName, inMods, efforts)
+		addEntry(m, m.ID, DisplayPrefix+m.DisplayName, m.Description, inMods, outMods, efforts)
+		if speedEnabled && !m.ImageOutput {
+			addEntry(m, m.ID+"-fast", DisplayPrefix+m.DisplayName+" (Fast)", "Fast mode for "+m.DisplayName, inMods, outMods, efforts)
+			addEntry(m, m.ID+"-ultrafast", DisplayPrefix+m.DisplayName+" (UltraFast)", "UltraFast mode for "+m.DisplayName, inMods, outMods, efforts)
 		}
 	}
 	return map[string]any{"Provider": ProviderID, "Models": models}

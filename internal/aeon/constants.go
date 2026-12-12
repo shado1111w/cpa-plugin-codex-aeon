@@ -50,6 +50,7 @@ type ModelConfig struct {
 	DefaultEffort string   `json:"default_effort" yaml:"default_effort"`
 	MaxEffort     string   `json:"max_effort,omitempty" yaml:"max_effort,omitempty"`
 	Image         bool     `json:"image" yaml:"image"`
+	ImageOutput   bool     `json:"image_output,omitempty" yaml:"image_output,omitempty"`
 	Enabled       bool     `json:"enabled" yaml:"enabled"`
 }
 
@@ -79,10 +80,50 @@ func effortRank(effort string) int {
 	return slices.Index(ValidEfforts, strings.ToLower(strings.TrimSpace(effort)))
 }
 
+// ImageModelAliases maps virtual OpenAI image model IDs to real upstream Codex Aeon models that can draw natively.
+var ImageModelAliases = map[string]string{
+	"gpt-image-2": "gpt-6.2-astra",
+}
+
+// VirtualImageModels returns virtual image-generation models exposed by the plugin.
+func VirtualImageModels() []ModelConfig {
+	allEfforts := []string{"low", "medium", "high", "xhigh", "max", "ultra"}
+	return []ModelConfig{
+		{
+			ID:            "gpt-image-2",
+			DisplayName:   "GPT Image 2",
+			Description:   "Virtual image generation model routed to GPT-6.2-Astra native image_gen",
+			ContextLength: 272000,
+			MaxOutput:     128000,
+			Efforts:       slices.Clone(allEfforts),
+			DefaultEffort: "high",
+			MaxEffort:     "ultra",
+			Image:         true,
+			ImageOutput:   true,
+			Enabled:       true,
+		},
+	}
+}
+
+// IsVirtualImageModel reports whether modelID is a virtual image-generation model alias.
+func IsVirtualImageModel(modelID string) bool {
+	_, ok := ImageModelAliases[strings.ToLower(strings.TrimSpace(modelID))]
+	return ok
+}
+
+// ResolveUpstreamModel maps virtual image model aliases (e.g. gpt-image-2 -> gpt-6.2-astra) to upstream model IDs.
+func ResolveUpstreamModel(modelID string) string {
+	clean := strings.TrimSpace(modelID)
+	if mapped, ok := ImageModelAliases[strings.ToLower(clean)]; ok {
+		return mapped
+	}
+	return clean
+}
+
 func DefaultModels() []ModelConfig {
 	allEfforts := []string{"low", "medium", "high", "xhigh", "max", "ultra"}
 	fiveEfforts := []string{"low", "medium", "high", "xhigh", "max"}
-	return []ModelConfig{
+	models := []ModelConfig{
 		{ID: "gpt-6.2-sol", DisplayName: "GPT-6.2-Sol", ContextLength: 500000, MaxOutput: 128000, Efforts: slices.Clone(allEfforts), DefaultEffort: "medium", MaxEffort: "ultra", Image: true, Enabled: true},
 		{ID: "gpt-6.2-astra", DisplayName: "GPT-6.2-Astra", ContextLength: 272000, MaxOutput: 128000, Efforts: slices.Clone(allEfforts), DefaultEffort: "high", MaxEffort: "ultra", Image: true, Enabled: true},
 		{ID: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra", ContextLength: 272000, MaxOutput: 128000, Efforts: slices.Clone(allEfforts), DefaultEffort: "medium", MaxEffort: "ultra", Image: true, Enabled: true},
@@ -92,6 +133,7 @@ func DefaultModels() []ModelConfig {
 		{ID: "gpt-6-astra", DisplayName: "GPT-6-Astra", ContextLength: 272000, MaxOutput: 128000, Efforts: slices.Clone(allEfforts), DefaultEffort: "high", MaxEffort: "ultra", Image: true, Enabled: true},
 		{ID: "gpt-5.6-luna", DisplayName: "GPT-5.6-Luna", ContextLength: 272000, MaxOutput: 128000, Efforts: slices.Clone(fiveEfforts), DefaultEffort: "low", MaxEffort: "max", Image: true, Enabled: true},
 	}
+	return append(models, VirtualImageModels()...)
 }
 
 // NormalizeEffort maps any effort string or alias to a valid Codex Aeon effort level.

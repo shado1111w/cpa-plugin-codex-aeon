@@ -286,7 +286,13 @@ func (c *utlsClient) roundTrip(req *http.Request, explicitProxy string) (*http.R
 	return resp, nil
 }
 
+var errResponseTooLarge = errors.New("upstream response body exceeded maximum allowed bytes")
+
 func (c *utlsClient) doUnary(ctx context.Context, method, rawURL string, headers http.Header, body []byte, explicitProxy string) (hostHTTPResponse, error) {
+	return c.doUnaryWithLimit(ctx, method, rawURL, headers, body, explicitProxy, 16*1024*1024)
+}
+
+func (c *utlsClient) doUnaryWithLimit(ctx context.Context, method, rawURL string, headers http.Header, body []byte, explicitProxy string, maxBytes int) (hostHTTPResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, bytes.NewReader(body))
 	if err != nil {
 		return hostHTTPResponse{}, err
@@ -307,10 +313,15 @@ func (c *utlsClient) doUnary(ctx context.Context, method, rawURL string, headers
 	}
 	defer resp.Body.Close()
 
-	// Cap unary response reads at 16 MiB.
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if maxBytes <= 0 {
+		maxBytes = 16 * 1024 * 1024
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 	if err != nil {
 		return hostHTTPResponse{}, err
+	}
+	if len(data) > maxBytes {
+		return hostHTTPResponse{}, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, maxBytes)
 	}
 	return hostHTTPResponse{
 		StatusCode: resp.StatusCode,

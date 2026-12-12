@@ -106,14 +106,17 @@ func (s *Service) handleManagement(raw json.RawMessage) (any, error) {
 	case "GET /status":
 		cfg := s.getConfig()
 		enabledModels := 0
+		publishedModels := 0
+		speedOn := cfg.SpeedModelsEnabled()
 		for _, m := range cfg.Models {
 			if m.Enabled {
 				enabledModels++
+				if speedOn && !m.ImageOutput {
+					publishedModels += 3
+				} else {
+					publishedModels++
+				}
 			}
-		}
-		publishedModels := enabledModels
-		if cfg.SpeedModelsEnabled() {
-			publishedModels = enabledModels * 3
 		}
 		return mgmtJSON(200, map[string]any{
 			"version":              Version,
@@ -675,6 +678,8 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 		Protocol:         "openai",
 		RequestedModel:   model,
 		Model:            model,
+		UpstreamModel:    ResolveUpstreamModel(model),
+		WantsImage:       IsVirtualImageModel(model),
 		Effort:           effort,
 		ServiceTier:      tier,
 		Stream:           false,
@@ -682,6 +687,9 @@ func (s *Service) mgmtTestModel(r ManagementRequest) (ManagementResponse, error)
 		InputItems:       []map[string]any{{"text": map[string]any{"text": prompt}}},
 		ReasoningSummary: cfg.ReasoningSummary,
 		IncludeUsage:     true,
+	}
+	if parsed.WantsImage {
+		parsed.BaseInstructions, parsed.DeveloperInstructions = splitInstructionsWithImage(nil, nil, false, true, "")
 	}
 	rawResp, execMeta, err := s.ExecuteNonStreamWithMeta(cred, parsed, r.HostCallbackID)
 	if err != nil && isAuthExpiredErr(err) {

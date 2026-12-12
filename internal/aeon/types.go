@@ -353,6 +353,9 @@ func (c *Config) Normalize() {
 		} else {
 			m.DefaultEffort = ClampEffort(fallbackDef, effAllowed, effAllowed[0])
 		}
+		if isKnown && dm.ImageOutput {
+			m.ImageOutput = true
+		}
 		normalized = append(normalized, m)
 	}
 	if len(normalized) == 0 {
@@ -391,6 +394,28 @@ func mergeDiscoveredModels(existing, live []ModelConfig, globalDefaultEffort str
 			lm.DefaultEffort = ClampEffort(lm.DefaultEffort, lm.EffectiveEfforts(), globalDefaultEffort)
 		}
 		merged = append(merged, lm)
+	}
+	// Preserve virtual image models (e.g. gpt-image-2) across upstream DiscoveryService/ListModels syncs.
+	seenMerged := make(map[string]bool, len(merged))
+	for _, m := range merged {
+		seenMerged[strings.ToLower(strings.TrimSpace(m.ID))] = true
+	}
+	for _, vm := range VirtualImageModels() {
+		key := strings.ToLower(strings.TrimSpace(vm.ID))
+		if seenMerged[key] {
+			continue
+		}
+		if prev, ok := prevByID[key]; ok {
+			vm.Enabled = prev.Enabled
+			if prev.MaxEffort != "" {
+				vm.MaxEffort = ClampEffort(prev.MaxEffort, vm.Efforts, vm.MaxEffort)
+			}
+			allowed := vm.EffectiveEfforts()
+			if prev.DefaultEffort != "" {
+				vm.DefaultEffort = ClampEffort(prev.DefaultEffort, allowed, vm.DefaultEffort)
+			}
+		}
+		merged = append(merged, vm)
 	}
 	return merged
 }
