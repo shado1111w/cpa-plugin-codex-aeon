@@ -170,6 +170,7 @@ func ParseCodexAuthJSON(raw []byte, source string) (Credential, error) {
 
 	meta := ExtractTokenMeta(at, idToken, explicitAcct)
 	email := firstNonEmpty(meta.Email, asString(root["email"]), asString(userObj["email"]))
+	userID := firstNonEmpty(meta.UserID, asString(root["user_id"]), asString(root["userId"]), asString(userObj["id"]))
 	plan := firstNonEmpty(meta.Plan, asString(root["plan"]), asString(root["plan_type"]), asString(root["planType"]), asString(acctObj["planType"]))
 	label := firstNonEmpty(asString(root["label"]), email)
 
@@ -194,7 +195,7 @@ func ParseCodexAuthJSON(raw []byte, source string) (Credential, error) {
 		AccountID:    meta.AccountID,
 		Email:        email,
 		Plan:         plan,
-		UserID:       meta.UserID,
+		UserID:       userID,
 		ExpiresAt:    exp,
 		Source:       source,
 	}
@@ -437,10 +438,71 @@ func buildCredentialFromTokens(at, rt, idToken, accountID, label, source string)
 	return c
 }
 
+func credentialPrincipalKey(c Credential) string {
+	acct := validUpstreamAccountID(c.AccountID)
+	uid := strings.TrimSpace(c.UserID)
+	email := strings.ToLower(strings.TrimSpace(c.Email))
+	switch {
+	case acct != "" && uid != "":
+		return "acct:" + acct + "|user:" + uid
+	case acct != "" && email != "":
+		return "acct:" + acct + "|email:" + email
+	case uid != "":
+		return "user:" + uid
+	case email != "":
+		return "email:" + email
+	case acct != "":
+		return "acct:" + acct
+	default:
+		return firstNonEmpty(strings.TrimSpace(c.RefreshToken), strings.TrimSpace(c.SessionToken), strings.TrimSpace(c.AccessToken))
+	}
+}
+
 func stableCredentialID(c Credential) string {
-	key := firstNonEmpty(c.AccountID, strings.ToLower(c.Email), c.UserID, c.RefreshToken, c.SessionToken, c.AccessToken)
+	key := credentialPrincipalKey(c)
 	sum := sha256.Sum256([]byte(key))
 	return ProviderID + "-" + hex.EncodeToString(sum[:8])
+}
+
+// sameCredentialPrincipal reports whether two credentials belong to the exact same
+// (workspace/account, user) seat. Team/Business/Enterprise seats share AccountID,
+// so AccountID alone never implies the same credential.
+func sameCredentialPrincipal(a, b Credential) bool {
+	acctA := validUpstreamAccountID(a.AccountID)
+	acctB := validUpstreamAccountID(b.AccountID)
+	uidA := strings.TrimSpace(a.UserID)
+	uidB := strings.TrimSpace(b.UserID)
+	emailA := strings.ToLower(strings.TrimSpace(a.Email))
+	emailB := strings.ToLower(strings.TrimSpace(b.Email))
+
+	if acctA != "" && acctB != "" && acctA != acctB {
+		return false
+	}
+	if uidA != "" && uidB != "" {
+		if uidA != uidB {
+			return false
+		}
+		if emailA != "" && emailB != "" && emailA != emailB {
+			return false
+		}
+		return acctA == acctB || acctA == "" || acctB == ""
+	}
+	if emailA != "" && emailB != "" {
+		if emailA != emailB {
+			return false
+		}
+		return acctA == acctB || acctA == "" || acctB == ""
+	}
+	if rtA, rtB := strings.TrimSpace(a.RefreshToken), strings.TrimSpace(b.RefreshToken); rtA != "" && rtB != "" {
+		return rtA == rtB
+	}
+	if stA, stB := strings.TrimSpace(a.SessionToken), strings.TrimSpace(b.SessionToken); stA != "" && stB != "" {
+		return stA == stB
+	}
+	if atA, atB := strings.TrimSpace(a.AccessToken), strings.TrimSpace(b.AccessToken); atA != "" && atB != "" {
+		return atA == atB
+	}
+	return false
 }
 
 func defaultCredLabel(c Credential) string {

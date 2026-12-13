@@ -837,36 +837,96 @@ func (s *Service) upsertCredential(c Credential, callbackID string, force bool) 
 	if c.ExpiresAt == 0 {
 		c.ExpiresAt = meta.ExpiresAt
 	}
-	if c.ID == "" {
-		c.ID = stableCredentialID(c)
+	incomingCustomLabel := strings.TrimSpace(c.Label)
+	defaultLbl := defaultCredLabel(c)
+	if incomingCustomLabel == "" {
+		c.Label = defaultLbl
 	}
-	if c.Label == "" {
-		c.Label = defaultCredLabel(c)
-	}
+	isCustomLabel := incomingCustomLabel != "" &&
+		incomingCustomLabel != defaultLbl &&
+		incomingCustomLabel != c.Email &&
+		!strings.HasPrefix(incomingCustomLabel, ProviderID+"-")
 
+	// Match an existing credential strictly by (AccountID, UserID/Email) principal so:
+	// 1. Multiple seats in the same Team/Business/Enterprise workspace (same AccountID, different UserID/Email)
+	//    NEVER overwrite each other.
+	// 2. Re-importing the exact same user+workspace (even if saved under a legacy AccountID-only ID)
+	//    updates that credential in place without creating duplicates.
+	var existing Credential
+	var exists bool
+	var filename string
 	s.mu.RLock()
-	existing, exists := s.creds[c.ID]
-	filename := s.authFiles[c.ID]
+	candidateID := stableCredentialID(c)
+	if cur, ok := s.creds[candidateID]; ok && sameCredentialPrincipal(cur, c) {
+		existing, exists, filename = cur, true, s.authFiles[cur.ID]
+	} else if c.ID != "" {
+		if cur, ok := s.creds[c.ID]; ok && sameCredentialPrincipal(cur, c) {
+			existing, exists, filename = cur, true, s.authFiles[cur.ID]
+		}
+	}
+	if !exists {
+		ids := make([]string, 0, len(s.creds))
+		for id := range s.creds {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			cur := s.creds[id]
+			if sameCredentialPrincipal(cur, c) {
+				existing, exists, filename = cur, true, s.authFiles[cur.ID]
+				break
+			}
+		}
+	}
+	if exists {
+		c.ID = existing.ID
+	} else {
+		c.ID = candidateID
+		for attempt := 0; ; attempt++ {
+			if _, taken := s.creds[c.ID]; !taken {
+				break
+			}
+			salt := fmt.Sprintf("%s|%s|%s|%s|%d",
+				candidateID,
+				firstNonEmpty(c.UserID, strings.ToLower(c.Email)),
+				firstNonEmpty(c.RefreshToken, c.SessionToken),
+				c.AccessToken,
+				attempt,
+			)
+			sum := sha256.Sum256([]byte(salt))
+			c.ID = ProviderID + "-" + hex.EncodeToString(sum[:8])
+		}
+		filename = ""
+	}
 	s.mu.RUnlock()
 
-	if exists && !force {
-		sameTokens := existing.AccessToken == c.AccessToken && existing.RefreshToken == c.RefreshToken
-		older := existing.ExpiresAt > 0 && c.ExpiresAt > 0 && c.ExpiresAt <= existing.ExpiresAt
-		if sameTokens || (older && (c.RefreshToken == "" || existing.RefreshToken == c.RefreshToken)) {
-			return false, nil
+	if exists {
+		if !force {
+			sameTokens := existing.AccessToken == c.AccessToken && existing.RefreshToken == c.RefreshToken
+			older := existing.ExpiresAt > 0 && c.ExpiresAt > 0 && c.ExpiresAt <= existing.ExpiresAt
+			if sameTokens || (older && (c.RefreshToken == "" || existing.RefreshToken == c.RefreshToken)) {
+				return false, nil
+			}
+			c.Disabled = existing.Disabled
 		}
-		if existing.Label != "" {
+		if existing.Label != "" && (!force || !isCustomLabel) {
 			c.Label = existing.Label
 		}
-		if existing.RefreshToken != "" && c.RefreshToken == "" {
+		if existing.RefreshToken != "" && c.RefreshToken == "" && (!force || c.SessionToken == "") {
 			c.RefreshToken = existing.RefreshToken
 		}
-		if existing.SessionToken != "" && c.SessionToken == "" {
+		if existing.SessionToken != "" && c.SessionToken == "" && (!force || c.RefreshToken == "") {
 			c.SessionToken = existing.SessionToken
 		}
-		c.Disabled = existing.Disabled
-		c.ProxyURL = existing.ProxyURL
-		c.Prefix = existing.Prefix
+		if existing.ProxyURL != "" && c.ProxyURL == "" {
+			c.ProxyURL = existing.ProxyURL
+		}
+		if existing.Prefix != "" && c.Prefix == "" {
+			c.Prefix = existing.Prefix
+		}
+		if existing.Priority != 0 && c.Priority == 0 {
+			c.Priority = existing.Priority
+		}
 	}
 	if err := s.persistCredential(c, filename); err != nil {
 		return false, fail(500, "save_failed", "保存凭据失败: "+err.Error())
@@ -1026,17 +1086,12 @@ func (s *Service) handleExecuteStream(raw json.RawMessage) (any, error) {
 	if err := s.begin(); err != nil {
 		return nil, err
 	}
+	defer s.active.Done()
 	var req ExecutorRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		s.active.Done()
 		return nil, fail(400, "invalid_request", "invalid executor stream request JSON")
 	}
-	res, err := s.runStream(req)
-	if err != nil {
-		s.active.Done()
-		return nil, err
-	}
-	return res, nil
+	return s.runStream(req)
 }
 
 func (s *Service) runStream(req ExecutorRequest) (any, error) {
@@ -1056,6 +1111,7 @@ func (s *Service) runStream(req ExecutorRequest) (any, error) {
 
 	// Run stream asynchronously after pre-flight validation; surface pre-first-chunk errors cleanly via ready chan.
 	s.scheduler.acquireInflight(cred.ID)
+	s.active.Add(1)
 	ready := make(chan error, 1)
 	go func() {
 		defer s.active.Done()
